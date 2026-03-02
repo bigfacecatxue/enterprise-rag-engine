@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from rag_engine.config import settings
@@ -108,3 +111,54 @@ class AnswerGenerator:
         except Exception:
             logger.warning("Claude API call failed; returning placeholder answer", exc_info=True)
             return fallback
+
+    async def generate_stream(
+        self, query: str, sources: list[SearchResult]
+    ) -> AsyncIterator[str]:
+        """Stream answer token-by-token from Claude.
+
+        Falls back to yielding a single chunk with the top source text if
+        the API key is missing, the anthropic package is unavailable, or the
+        API call fails.
+        """
+        fallback = sources[0].text if sources else "No results found."
+
+        if not self._api_key:
+            yield fallback
+            return
+
+        client = self.client
+        if client is None:
+            yield fallback
+            return
+
+        user_message = build_user_message(query, sources)
+
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def _run_stream() -> None:
+            try:
+                with client.messages.stream(
+                    model=self._model,
+                    max_tokens=self._max_tokens,
+                    temperature=self._temperature,
+                    system=SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": user_message}],
+                ) as stream:
+                    for text in stream.text_stream:
+                        loop.call_soon_threadsafe(queue.put_nowait, text)
+            except Exception:
+                logger.warning("Claude streaming failed; returning fallback", exc_info=True)
+                loop.call_soon_threadsafe(queue.put_nowait, fallback)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        thread = threading.Thread(target=_run_stream, daemon=True)
+        thread.start()
+
+        while True:
+            chunk = await queue.get()
+            if chunk is None:
+                break
+            yield chunk

@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -50,3 +52,28 @@ class QueryRequest(BaseModel):
 class QueryResponse(BaseModel):
     answer: str
     sources: list[SearchResult] = Field(default_factory=list)
+
+
+# --- SSE event schemas ---
+
+
+class SSESourcesEvent(BaseModel):
+    type: Literal["sources"] = "sources"
+    sources: list[SearchResult]
+
+
+class SSEAnswerChunkEvent(BaseModel):
+    type: Literal["answer_chunk"] = "answer_chunk"
+    text: str
+
+
+class SSEDoneEvent(BaseModel):
+    type: Literal["done"] = "done"
+
+
+class SSEErrorEvent(BaseModel):
+    type: Literal["error"] = "error"
+    message: str
+
+
+SSEEvent = SSESourcesEvent | SSEAnswerChunkEvent | SSEDoneEvent | SSEErrorEvent

@@ -32,5 +32,9 @@ Thumbs.db
 # uv
 backend/.venv/
 
+# Evaluation data & results
+eval/data/*.json
+eval/results/
+
 # Docker
 docker-compose.override.yml
