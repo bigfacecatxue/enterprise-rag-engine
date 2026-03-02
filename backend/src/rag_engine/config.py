@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 50
     rerank_top_n: int = 5
 
+    # LLM (answer generation)
+    anthropic_api_key: str = ""
+    llm_model: str = "claude-sonnet-4-20250514"
+    llm_max_tokens: int = 1024
+    llm_temperature: float = 0.0
+
     model_config = {"env_file": ".env", "extra": "ignore"}
 
 

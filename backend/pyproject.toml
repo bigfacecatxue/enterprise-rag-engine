@@ -26,8 +26,11 @@ retrieval = [
     "fastembed>=0.4",
     "sentence-transformers>=3.0",
 ]
+llm = [
+    "anthropic>=0.43",
+]
 eval = []
-all = ["rag-engine[ingestion,retrieval,eval]"]
+all = ["rag-engine[ingestion,retrieval,llm,eval]"]
 
 [dependency-groups]
 dev = [

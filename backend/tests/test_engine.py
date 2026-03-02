@@ -1,0 +1,89 @@
+"""Tests for retrieval engine with LLM answer generation."""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from rag_engine.models.schemas import ChunkMetadata, SearchResult
+from rag_engine.retrieval.engine import retrieve
+
+
+def _make_result(chunk_id: str, text: str) -> SearchResult:
+    return SearchResult(
+        chunk_id=chunk_id,
+        text=text,
+        score=0.9,
+        metadata=ChunkMetadata(
+            document_id="doc1",
+            source_file="10k.pdf",
+            page_number=42,
+            company_name="ACME",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
+async def test_retrieve_uses_generator(mock_search):
+    """Generator should be called with query and reranked sources."""
+    mock_search.return_value = [
+        _make_result("c1", "Revenue was $1B."),
+        _make_result("c2", "Net income was $200M."),
+    ]
+
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query.return_value = [0.1] * 384
+    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
+
+    mock_reranker = MagicMock()
+    mock_reranker.rerank.return_value = [_make_result("c1", "Revenue was $1B.")]
+
+    mock_generator = AsyncMock()
+    mock_generator.generate.return_value = "ACME's revenue was $1B for FY2024 [1]."
+
+    client = AsyncMock()
+
+    response = await retrieve(
+        client=client,
+        query="What was revenue?",
+        embedder=mock_embedder,
+        reranker=mock_reranker,
+        generator=mock_generator,
+    )
+
+    assert response.answer == "ACME's revenue was $1B for FY2024 [1]."
+    mock_generator.generate.assert_called_once_with(
+        query="What was revenue?",
+        sources=mock_reranker.rerank.return_value,
+    )
+
+
+@pytest.mark.asyncio
+@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
+async def test_retrieve_generator_fallback_on_no_results(mock_search):
+    """With no search results, generator should still be called and return fallback."""
+    mock_search.return_value = []
+
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query.return_value = [0.1] * 384
+    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
+
+    mock_reranker = MagicMock()
+    mock_reranker.rerank.return_value = []
+
+    mock_generator = AsyncMock()
+    mock_generator.generate.return_value = "No results found."
+
+    client = AsyncMock()
+
+    response = await retrieve(
+        client=client,
+        query="Unknown?",
+        embedder=mock_embedder,
+        reranker=mock_reranker,
+        generator=mock_generator,
+    )
+
+    assert response.answer == "No results found."
+    assert response.sources == []
+    mock_generator.generate.assert_called_once_with(query="Unknown?", sources=[])

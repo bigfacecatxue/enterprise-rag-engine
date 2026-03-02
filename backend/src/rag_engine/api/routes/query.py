@@ -14,6 +14,7 @@ async def query(request: Request, body: QueryRequest) -> QueryResponse:
     client = request.app.state.qdrant
     embedder = getattr(request.app.state, "embedder", None)
     reranker = getattr(request.app.state, "reranker", None)
+    generator = getattr(request.app.state, "generator", None)
 
     return await retrieve(
         client=client,
@@ -23,4 +24,5 @@ async def query(request: Request, body: QueryRequest) -> QueryResponse:
         top_k=body.top_k,
         embedder=embedder,
         reranker=reranker,
+        generator=generator,
     )

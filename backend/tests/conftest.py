@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from rag_engine.llm.generator import AnswerGenerator
 from rag_engine.main import app
 from rag_engine.models.schemas import Chunk, ChunkMetadata
 
@@ -15,9 +16,16 @@ def mock_qdrant():
 
 
 @pytest.fixture
-def client(mock_qdrant):
+def mock_generator():
+    """Mock generator that returns a placeholder answer (no API key)."""
+    return AnswerGenerator(api_key="")
+
+
+@pytest.fixture
+def client(mock_qdrant, mock_generator):
     with TestClient(app) as c:
         app.state.qdrant = mock_qdrant
+        app.state.generator = mock_generator
         yield c
 
 
