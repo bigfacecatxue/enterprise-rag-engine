@@ -1,0 +1,122 @@
+"""Ingestion pipeline: parse → chunk → embed → upsert to Qdrant."""
+
+from __future__ import annotations
+
+from qdrant_client import AsyncQdrantClient, models
+
+from rag_engine.config import settings
+from rag_engine.ingestion.chunker import create_chunks
+from rag_engine.ingestion.embedder import Embedder
+from rag_engine.ingestion.parser import generate_document_id, parse_pdf
+from rag_engine.models.schemas import Chunk
+
+DENSE_DIM = 384  # BAAI/bge-small-en-v1.5
+
+
+async def ensure_collection(
+    client: AsyncQdrantClient,
+    collection_name: str,
+) -> None:
+    """Create the Qdrant collection if it doesn't exist.
+
+    Uses named vectors: 'dense' (384-dim) + 'sparse' (BM25).
+    """
+    collections = await client.get_collections()
+    existing = [c.name for c in collections.collections]
+    if collection_name in existing:
+        return
+
+    await client.create_collection(
+        collection_name=collection_name,
+        vectors_config={
+            "dense": models.VectorParams(
+                size=DENSE_DIM,
+                distance=models.Distance.COSINE,
+            ),
+        },
+        sparse_vectors_config={
+            "sparse": models.SparseVectorParams(
+                modifier=models.Modifier.IDF,
+            ),
+        },
+    )
+
+
+async def ingest_pdf(
+    client: AsyncQdrantClient,
+    file_path: str,
+    company_name: str = "",
+    collection_name: str = "",
+    embedder: Embedder | None = None,
+) -> tuple[str, int]:
+    """Orchestrate PDF ingestion: parse → chunk → embed → upsert.
+
+    Returns (document_id, chunks_created).
+    """
+    collection = collection_name or settings.collection_name
+    await ensure_collection(client, collection)
+
+    # Parse
+    texts = parse_pdf(file_path)
+    document_id = generate_document_id(file_path, company_name)
+
+    # Chunk
+    chunks = create_chunks(
+        texts=texts,
+        document_id=document_id,
+        source_file=file_path,
+        company_name=company_name,
+        parent_chunk_size=settings.parent_chunk_size,
+        child_chunk_size=settings.chunk_size,
+        child_chunk_overlap=settings.chunk_overlap,
+    )
+
+    if not chunks:
+        return document_id, 0
+
+    # Embed
+    if embedder is None:
+        embedder = Embedder()
+
+    chunk_texts = [c.text for c in chunks]
+    dense_embeddings = embedder.embed_texts(chunk_texts)
+    sparse_embeddings = embedder.embed_sparse(chunk_texts)
+
+    # Upsert to Qdrant
+    points = _build_points(chunks, dense_embeddings, sparse_embeddings)
+    await client.upsert(collection_name=collection, points=points)
+
+    return document_id, len(chunks)
+
+
+def _build_points(
+    chunks: list[Chunk],
+    dense_embeddings: list[list[float]],
+    sparse_embeddings: list[dict],
+) -> list[models.PointStruct]:
+    """Build Qdrant point structs from chunks and embeddings."""
+    points = []
+    for chunk, dense_vec, sparse_vec in zip(
+        chunks, dense_embeddings, sparse_embeddings, strict=True
+    ):
+        point = models.PointStruct(
+            id=chunk.id,
+            vector={
+                "dense": dense_vec,
+                "sparse": models.SparseVector(
+                    indices=sparse_vec["indices"],
+                    values=sparse_vec["values"],
+                ),
+            },
+            payload={
+                "text": chunk.text,
+                "document_id": chunk.metadata.document_id,
+                "source_file": chunk.metadata.source_file,
+                "company_name": chunk.metadata.company_name,
+                "page_number": chunk.metadata.page_number,
+                "chunk_type": chunk.metadata.chunk_type,
+                "parent_id": chunk.metadata.parent_id,
+            },
+        )
+        points.append(point)
+    return points

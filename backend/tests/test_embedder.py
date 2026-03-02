@@ -1,0 +1,73 @@
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+
+def test_embed_texts_returns_list_of_lists(mock_embedder):
+    """embed_texts should return a list of float lists."""
+    result = mock_embedder.embed_texts(["hello"])
+    assert isinstance(result, list)
+    assert isinstance(result[0], list)
+    assert len(result[0]) == 384
+
+
+def test_embed_sparse_returns_indices_and_values(mock_embedder):
+    """embed_sparse should return dicts with indices and values."""
+    result = mock_embedder.embed_sparse(["hello"])
+    assert isinstance(result, list)
+    assert "indices" in result[0]
+    assert "values" in result[0]
+
+
+def test_embed_query_returns_flat_list(mock_embedder):
+    """embed_query should return a single flat list of floats."""
+    result = mock_embedder.embed_query("hello")
+    assert isinstance(result, list)
+    assert len(result) == 384
+
+
+def test_embed_query_sparse_returns_dict(mock_embedder):
+    """embed_query_sparse should return a dict with indices and values."""
+    result = mock_embedder.embed_query_sparse("hello")
+    assert isinstance(result, dict)
+    assert "indices" in result
+    assert "values" in result
+
+
+@patch("rag_engine.ingestion.embedder.settings")
+def test_embedder_lazy_loads_dense(mock_settings):
+    """Dense model should not be loaded until first use."""
+    mock_settings.embedding_model = "test-model"
+    mock_settings.sparse_model = "test-sparse"
+
+    from rag_engine.ingestion.embedder import Embedder
+
+    embedder = Embedder(dense_model="test-model", sparse_model="test-sparse")
+    assert embedder._dense_model is None  # Not loaded yet
+
+    mock_instance = MagicMock()
+    mock_instance.embed.return_value = iter([np.array([0.1] * 384)])
+
+    with patch("fastembed.TextEmbedding", return_value=mock_instance) as mock_te:
+        embedder._load_dense()
+        assert embedder._dense_model is not None
+        mock_te.assert_called_once_with(model_name="test-model")
+
+
+@patch("rag_engine.ingestion.embedder.settings")
+def test_embedder_lazy_loads_sparse(mock_settings):
+    """Sparse model should not be loaded until first use."""
+    mock_settings.embedding_model = "test-model"
+    mock_settings.sparse_model = "test-sparse"
+
+    from rag_engine.ingestion.embedder import Embedder
+
+    embedder = Embedder(dense_model="test-model", sparse_model="test-sparse")
+    assert embedder._sparse_model is None
+
+    mock_instance = MagicMock()
+
+    with patch("fastembed.SparseTextEmbedding", return_value=mock_instance) as mock_ste:
+        embedder._load_sparse()
+        assert embedder._sparse_model is not None
+        mock_ste.assert_called_once_with(model_name="test-sparse")
