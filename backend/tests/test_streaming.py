@@ -28,8 +28,10 @@ def _make_result(chunk_id: str, text: str) -> SearchResult:
 
 
 @pytest.mark.asyncio
-async def test_generate_stream_no_api_key_yields_fallback():
+@patch("rag_engine.llm.generator.settings")
+async def test_generate_stream_no_api_key_yields_fallback(mock_settings):
     """Without API key, should yield a single fallback chunk."""
+    mock_settings.anthropic_api_key = ""
     gen = AnswerGenerator(api_key="")
     sources = [_make_result("c1", "Revenue was $1B.")]
     chunks = [c async for c in gen.generate_stream("What was revenue?", sources)]

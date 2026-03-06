@@ -1,5 +1,6 @@
 """Parent-child chunking for RAG."""
 
+import hashlib
 import uuid
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -65,13 +66,17 @@ def create_chunks(
     chunks: list[Chunk] = []
     parent_offset = 0
 
-    for parent_text in parent_texts:
-        parent_id = uuid.uuid4().hex[:16]
+    def _deterministic_uuid(seed: str) -> str:
+        """Generate a deterministic UUID from a seed string."""
+        return str(uuid.UUID(hashlib.md5(seed.encode()).hexdigest()))
+
+    for i, parent_text in enumerate(parent_texts):
+        parent_uuid = _deterministic_uuid(f"{document_id}_p_{i}_{parent_text[:64]}")
         page_num = _page_for_offset(parent_offset)
 
         # Store parent chunk
         parent_chunk = Chunk(
-            id=f"{document_id}_p_{parent_id}",
+            id=parent_uuid,
             text=parent_text,
             metadata=ChunkMetadata(
                 document_id=document_id,
@@ -86,10 +91,10 @@ def create_chunks(
 
         # Split parent into children
         child_texts = child_splitter.split_text(parent_text)
-        for child_text in child_texts:
-            child_id = uuid.uuid4().hex[:16]
+        for j, child_text in enumerate(child_texts):
+            child_uuid = _deterministic_uuid(f"{document_id}_c_{i}_{j}_{child_text[:64]}")
             child_chunk = Chunk(
-                id=f"{document_id}_c_{child_id}",
+                id=child_uuid,
                 text=child_text,
                 metadata=ChunkMetadata(
                     document_id=document_id,

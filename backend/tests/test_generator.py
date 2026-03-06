@@ -1,6 +1,6 @@
 """Tests for LLM answer generation."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -78,8 +78,10 @@ def test_build_user_message():
 
 
 @pytest.mark.asyncio
-async def test_generate_no_api_key_returns_fallback():
+@patch("rag_engine.llm.generator.settings")
+async def test_generate_no_api_key_returns_fallback(mock_settings):
     """Without API key, should return top chunk text."""
+    mock_settings.anthropic_api_key = ""
     gen = AnswerGenerator(api_key="")
     sources = [_make_result("c1", "Revenue was $1B.")]
     answer = await gen.generate("What was revenue?", sources)
@@ -87,8 +89,10 @@ async def test_generate_no_api_key_returns_fallback():
 
 
 @pytest.mark.asyncio
-async def test_generate_no_api_key_no_sources():
+@patch("rag_engine.llm.generator.settings")
+async def test_generate_no_api_key_no_sources(mock_settings):
     """Without API key and no sources, should return 'No results found.'."""
+    mock_settings.anthropic_api_key = ""
     gen = AnswerGenerator(api_key="")
     answer = await gen.generate("Unknown?", [])
     assert answer == "No results found."

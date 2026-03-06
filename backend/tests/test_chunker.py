@@ -58,9 +58,11 @@ def test_create_chunks_child_references_parent():
         assert child.metadata.parent_id in parents
 
 
-def test_create_chunks_ids_contain_document_id():
-    """All chunk IDs should contain the document ID."""
+def test_create_chunks_ids_are_valid_uuids():
+    """All chunk IDs should be valid UUIDs."""
+    import uuid
+
     texts = ["Test content for chunking."]
     chunks = create_chunks(texts, document_id="mydoc", source_file="test.pdf")
     for chunk in chunks:
-        assert "mydoc" in chunk.id
+        uuid.UUID(chunk.id)  # raises if not a valid UUID

@@ -1,4 +1,4 @@
-"""PDF parsing using unstructured."""
+"""PDF parsing using pdfminer (lightweight, no OCR dependencies)."""
 
 from __future__ import annotations
 
@@ -15,15 +15,20 @@ def generate_document_id(file_path: str, company_name: str = "") -> str:
 def parse_pdf(file_path: str) -> list[str]:
     """Parse a PDF file and return a list of text elements.
 
-    Uses unstructured's hi_res strategy for table extraction.
-    Import is deferred so tests can mock this function without requiring system libs.
+    Uses pdfminer directly for lightweight text extraction.
+    Works well for text-based PDFs (SEC filings, reports).
     """
-    from unstructured.partition.pdf import partition_pdf
+    from pdfminer.high_level import extract_pages  # noqa: I001
+    from pdfminer.layout import LTTextContainer
 
-    elements = partition_pdf(filename=file_path, strategy="hi_res")
     texts: list[str] = []
-    for el in elements:
-        text = str(el).strip()
-        if text:
-            texts.append(text)
+    for page_layout in extract_pages(file_path):
+        page_texts: list[str] = []
+        for element in page_layout:
+            if isinstance(element, LTTextContainer):
+                text = element.get_text().strip()
+                if text:
+                    page_texts.append(text)
+        if page_texts:
+            texts.append("\n".join(page_texts))
     return texts

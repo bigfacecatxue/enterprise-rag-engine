@@ -1,4 +1,3 @@
-import sys
 from unittest.mock import MagicMock, patch
 
 from rag_engine.ingestion.parser import generate_document_id
@@ -26,39 +25,40 @@ def test_generate_document_id_uses_filename_only():
 
 
 def test_parse_pdf_returns_texts():
-    """parse_pdf should return text strings from elements."""
-    mock_el1 = MagicMock()
-    mock_el1.__str__ = lambda self: "First paragraph."
-    mock_el2 = MagicMock()
-    mock_el2.__str__ = lambda self: "Second paragraph."
+    """parse_pdf should return page texts from pdfminer."""
+    mock_text_elem = MagicMock()
+    mock_text_elem.get_text.return_value = "First paragraph."
 
-    mock_module = MagicMock()
-    mock_module.partition_pdf.return_value = [mock_el1, mock_el2]
+    mock_page = MagicMock()
+    mock_page.__iter__ = MagicMock(return_value=iter([mock_text_elem]))
 
-    with patch.dict(sys.modules, {"unstructured.partition.pdf": mock_module}):
+    with patch("pdfminer.high_level.extract_pages", return_value=[mock_page]):
+        from pdfminer.layout import LTTextContainer
+
+        # Make isinstance check pass
+        mock_text_elem.__class__ = LTTextContainer
         from rag_engine.ingestion.parser import parse_pdf
 
         result = parse_pdf("/fake/path.pdf")
 
-    assert result == ["First paragraph.", "Second paragraph."]
-    mock_module.partition_pdf.assert_called_once_with(
-        filename="/fake/path.pdf", strategy="hi_res"
-    )
+    assert len(result) == 1
+    assert "First paragraph." in result[0]
 
 
 def test_parse_pdf_filters_empty():
-    """parse_pdf should skip empty elements."""
-    mock_el1 = MagicMock()
-    mock_el1.__str__ = lambda self: "Content."
-    mock_el2 = MagicMock()
-    mock_el2.__str__ = lambda self: "   "
+    """parse_pdf should skip pages with only whitespace."""
+    mock_text_elem = MagicMock()
+    mock_text_elem.get_text.return_value = "   "
 
-    mock_module = MagicMock()
-    mock_module.partition_pdf.return_value = [mock_el1, mock_el2]
+    mock_page = MagicMock()
+    mock_page.__iter__ = MagicMock(return_value=iter([mock_text_elem]))
 
-    with patch.dict(sys.modules, {"unstructured.partition.pdf": mock_module}):
+    with patch("pdfminer.high_level.extract_pages", return_value=[mock_page]):
+        from pdfminer.layout import LTTextContainer
+
+        mock_text_elem.__class__ = LTTextContainer
         from rag_engine.ingestion.parser import parse_pdf
 
         result = parse_pdf("/fake/path.pdf")
 
-    assert result == ["Content."]
+    assert result == []

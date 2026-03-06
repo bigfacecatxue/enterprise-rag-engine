@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from qdrant_client import AsyncQdrantClient, models
 
 from rag_engine.config import settings
@@ -9,6 +11,8 @@ from rag_engine.ingestion.chunker import create_chunks
 from rag_engine.ingestion.embedder import Embedder
 from rag_engine.ingestion.parser import generate_document_id, parse_pdf
 from rag_engine.models.schemas import Chunk
+
+logger = logging.getLogger(__name__)
 
 DENSE_DIM = 384  # BAAI/bge-small-en-v1.5
 
@@ -57,7 +61,9 @@ async def ingest_pdf(
     await ensure_collection(client, collection)
 
     # Parse
+    logger.info("Parsing PDF: %s", file_path)
     texts = parse_pdf(file_path)
+    logger.info("Parsed %d text elements", len(texts))
     document_id = generate_document_id(file_path, company_name)
 
     # Chunk
@@ -71,20 +77,31 @@ async def ingest_pdf(
         child_chunk_overlap=settings.chunk_overlap,
     )
 
+    logger.info("Created %d chunks", len(chunks))
+
     if not chunks:
         return document_id, 0
 
-    # Embed
+    # Embed and upsert in batches to avoid OOM on large documents
     if embedder is None:
         embedder = Embedder()
 
-    chunk_texts = [c.text for c in chunks]
-    dense_embeddings = embedder.embed_texts(chunk_texts)
-    sparse_embeddings = embedder.embed_sparse(chunk_texts)
+    batch_size = 32
+    total_upserted = 0
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start : start + batch_size]
+        batch_texts = [c.text for c in batch]
+        logger.info(
+            "Embedding batch %d-%d of %d...",
+            start, start + len(batch), len(chunks),
+        )
+        dense_embeddings = embedder.embed_texts(batch_texts)
+        sparse_embeddings = embedder.embed_sparse(batch_texts)
 
-    # Upsert to Qdrant
-    points = _build_points(chunks, dense_embeddings, sparse_embeddings)
-    await client.upsert(collection_name=collection, points=points)
+        points = _build_points(batch, dense_embeddings, sparse_embeddings)
+        await client.upsert(collection_name=collection, points=points)
+        total_upserted += len(points)
+        logger.info("Upserted %d / %d points", total_upserted, len(chunks))
 
     return document_id, len(chunks)
 
