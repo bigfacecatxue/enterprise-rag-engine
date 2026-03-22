@@ -7,6 +7,7 @@ import logging
 from qdrant_client import AsyncQdrantClient, models
 
 from rag_engine.config import settings
+from rag_engine.ingestion.cache import load_cached_texts, save_cached_texts
 from rag_engine.ingestion.chunker import create_chunks
 from rag_engine.ingestion.embedder import Embedder
 from rag_engine.ingestion.parser import generate_document_id, parse_pdf
@@ -52,6 +53,7 @@ async def ingest_pdf(
     company_name: str = "",
     collection_name: str = "",
     embedder: Embedder | None = None,
+    force_reparse: bool = False,
 ) -> tuple[str, int]:
     """Orchestrate PDF ingestion: parse → chunk → embed → upsert.
 
@@ -60,11 +62,22 @@ async def ingest_pdf(
     collection = collection_name or settings.collection_name
     await ensure_collection(client, collection)
 
-    # Parse
-    logger.info("Parsing PDF: %s", file_path)
-    texts = parse_pdf(file_path)
-    logger.info("Parsed %d text elements", len(texts))
+    # Generate ID first (needed as cache key)
     document_id = generate_document_id(file_path, company_name)
+
+    # Parse (with optional cache)
+    use_cache = settings.parse_cache_enabled and not force_reparse
+    texts = None
+    if use_cache:
+        texts = load_cached_texts(settings.parse_cache_dir, document_id)
+
+    if texts is None:
+        logger.info("Parsing PDF: %s", file_path)
+        texts = parse_pdf(file_path)
+        if use_cache:
+            save_cached_texts(settings.parse_cache_dir, document_id, texts, file_path)
+
+    logger.info("Parsed %d text elements", len(texts))
 
     # Chunk
     chunks = create_chunks(

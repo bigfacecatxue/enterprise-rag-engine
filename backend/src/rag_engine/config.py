@@ -12,9 +12,13 @@ class Settings(BaseSettings):
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
 
     # Chunking
-    chunk_size: int = 512
-    chunk_overlap: int = 50
-    parent_chunk_size: int = 2048
+    chunk_size: int = 2000
+    chunk_overlap: int = 200
+    parent_chunk_size: int = 8000
+
+    # Parse cache
+    parse_cache_dir: str = ".parse_cache"
+    parse_cache_enabled: bool = True
 
     # Retrieval
     collection_name: str = "documents"
