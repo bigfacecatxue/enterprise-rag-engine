@@ -33,8 +33,13 @@ Thumbs.db
 backend/.venv/
 
 # Evaluation data & results
-eval/data/*.json
+eval/data/
 eval/results/
+backend/eval/data/
+backend/eval/results/
+
+# Parse cache
+.parse_cache/
 
 # Docker
 docker-compose.override.yml

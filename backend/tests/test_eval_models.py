@@ -5,7 +5,10 @@ from rag_engine.eval.models import (
     EvalRunSummary,
     FinanceBenchItem,
     MetricScores,
+    ParsingResult,
     RAGOutput,
+    RetrievalResult,
+    StageReport,
 )
 
 
@@ -92,3 +95,81 @@ def test_eval_run_summary_serialization():
     data = summary.model_dump()
     assert data["run_id"] == "abc"
     assert data["results"] == []
+    assert data["stage_reports"] == []
+
+
+# --- New stage-level model tests ---
+
+
+def test_parsing_result():
+    result = ParsingResult(
+        question_id="q1",
+        evidence_text="Revenue was $1B.",
+        found=True,
+        match_score=0.95,
+        parsed_text_snippet="...Revenue was $1B in the fiscal year...",
+    )
+    assert result.found is True
+    assert result.match_score == 0.95
+
+
+def test_parsing_result_defaults():
+    result = ParsingResult(question_id="q1")
+    assert result.found is False
+    assert result.match_score == 0.0
+    assert result.evidence_text == ""
+
+
+def test_retrieval_result():
+    result = RetrievalResult(
+        question_id="q1",
+        pass_at_5=True,
+        pass_at_10=True,
+        pass_at_20=True,
+        retrieved_chunks=["chunk1", "chunk2"],
+    )
+    assert result.pass_at_5 is True
+    assert len(result.retrieved_chunks) == 2
+
+
+def test_retrieval_result_defaults():
+    result = RetrievalResult(question_id="q1")
+    assert result.pass_at_5 is False
+    assert result.pass_at_10 is False
+    assert result.pass_at_20 is False
+    assert result.retrieved_chunks == []
+
+
+def test_stage_report():
+    report = StageReport(
+        stage="parsing",
+        total_questions=10,
+        passed=8,
+        failed=2,
+        metric_averages={"evidence_recall": 0.8},
+        gate_passed=True,
+        gate_threshold=0.5,
+        gate_value=0.8,
+    )
+    assert report.stage == "parsing"
+    assert report.gate_passed is True
+    assert report.metric_averages["evidence_recall"] == 0.8
+
+
+def test_stage_report_defaults():
+    report = StageReport(stage="retrieval")
+    assert report.total_questions == 0
+    assert report.gate_passed is True
+    assert report.metric_averages == {}
+
+
+def test_eval_run_summary_with_stage_reports():
+    report = StageReport(stage="parsing", total_questions=5, passed=4, failed=1)
+    summary = EvalRunSummary(
+        run_id="abc",
+        timestamp="2024-01-01T00:00:00Z",
+        total_questions=5,
+        stage_reports=[report],
+    )
+    assert len(summary.stage_reports) == 1
+    assert summary.stage_reports[0].stage == "parsing"

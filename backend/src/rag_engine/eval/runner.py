@@ -1,4 +1,4 @@
-"""Evaluation runner: load dataset, run RAG pipeline, compute metrics, save results."""
+"""Cascading 3-stage evaluation runner: parsing → retrieval → generation."""
 
 from __future__ import annotations
 
@@ -12,28 +12,339 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from rag_engine.config import settings
-from rag_engine.eval.metrics import MetricEvaluator
+from rag_engine.eval.metrics import MetricEvaluator, evidence_found
 from rag_engine.eval.models import (
     EvalResult,
     EvalRunSummary,
     FinanceBenchItem,
+    ParsingResult,
     RAGOutput,
+    RetrievalResult,
+    StageReport,
 )
 
 logger = logging.getLogger(__name__)
 
+# Gate thresholds
+PARSING_GATE_THRESHOLD = 0.5
+RETRIEVAL_GATE_THRESHOLD = 0.2
+GENERATION_GATE_THRESHOLD = 0.3
+
 
 def load_dataset(path: str | Path) -> list[FinanceBenchItem]:
-    """Load a FinanceBench JSON file (dev or test split)."""
+    """Load a FinanceBench JSON file."""
     data = json.loads(Path(path).read_text())
     return [FinanceBenchItem(**item) for item in data]
 
 
-async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
-    """Run a single question through the RAG pipeline.
+# --- Stage 1: Parsing ---
 
-    Requires a running Qdrant instance with ingested data.
+
+def run_parsing_stage(
+    items: list[FinanceBenchItem],
+    pdf_dir: Path,
+    batch_size: int = 5,
+) -> tuple[list[ParsingResult], StageReport]:
+    """Parse PDFs and check if evidence text is found in the parsed output.
+
+    Processes documents in batches to limit RAM usage.
     """
+    from rag_engine.ingestion.parser import parse_pdf
+
+    results: list[ParsingResult] = []
+
+    # Group items by source_doc to avoid re-parsing the same PDF
+    doc_to_items: dict[str, list[FinanceBenchItem]] = {}
+    for item in items:
+        doc_to_items.setdefault(item.source_doc, []).append(item)
+
+    doc_names = list(doc_to_items.keys())
+    parsed_cache: dict[str, str] = {}
+
+    for batch_start in range(0, len(doc_names), batch_size):
+        batch = doc_names[batch_start : batch_start + batch_size]
+        logger.info(
+            "Parsing batch %d-%d of %d documents",
+            batch_start + 1,
+            min(batch_start + len(batch), len(doc_names)),
+            len(doc_names),
+        )
+
+        # Parse PDFs in this batch
+        for doc_name in batch:
+            if doc_name in parsed_cache:
+                continue
+            pdf_path = pdf_dir / doc_name
+            if not pdf_path.exists():
+                logger.warning("PDF not found: %s", pdf_path)
+                parsed_cache[doc_name] = ""
+                continue
+            try:
+                texts = parse_pdf(str(pdf_path))
+                parsed_cache[doc_name] = "\n\n".join(texts)
+            except Exception:
+                logger.exception("Failed to parse %s", doc_name)
+                parsed_cache[doc_name] = ""
+
+        # Evaluate evidence for items in this batch
+        for doc_name in batch:
+            parsed_text = parsed_cache.get(doc_name, "")
+            for item in doc_to_items[doc_name]:
+                if not item.evidence_text:
+                    results.append(ParsingResult(
+                        question_id=item.question_id,
+                        evidence_text=item.evidence_text,
+                        found=True,
+                        match_score=1.0,
+                        parsed_text_snippet="(no evidence text to check)",
+                    ))
+                    continue
+
+                found, score = evidence_found(parsed_text, item.evidence_text)
+                snippet = ""
+                if found and parsed_text:
+                    # Find approximate location of evidence in parsed text
+                    norm_evidence = " ".join(item.evidence_text.lower().split())
+                    norm_parsed = " ".join(parsed_text.lower().split())
+                    idx = norm_parsed.find(norm_evidence[:50])
+                    if idx >= 0:
+                        start = max(0, idx - 50)
+                        end = min(len(norm_parsed), idx + len(norm_evidence) + 50)
+                        snippet = norm_parsed[start:end]
+
+                results.append(ParsingResult(
+                    question_id=item.question_id,
+                    evidence_text=item.evidence_text,
+                    found=found,
+                    match_score=score,
+                    parsed_text_snippet=snippet[:500],
+                ))
+
+        # Free parsed text for completed batch to save RAM
+        for doc_name in batch:
+            parsed_cache.pop(doc_name, None)
+
+    # Build stage report
+    total = len(results)
+    passed = sum(1 for r in results if r.found)
+    recall = passed / total if total else 0.0
+    gate_passed = recall >= PARSING_GATE_THRESHOLD
+
+    report = StageReport(
+        stage="parsing",
+        total_questions=total,
+        passed=passed,
+        failed=total - passed,
+        metric_averages={
+            "evidence_recall": round(recall, 4),
+            "avg_match_score": round(
+                sum(r.match_score for r in results) / total if total else 0.0, 4
+            ),
+        },
+        gate_passed=gate_passed,
+        gate_threshold=PARSING_GATE_THRESHOLD,
+        gate_value=round(recall, 4),
+    )
+
+    return results, report
+
+
+# --- Stage 2: Retrieval ---
+
+
+async def run_retrieval_stage(
+    items: list[FinanceBenchItem],
+    parsing_results: list[ParsingResult] | None = None,
+    batch_size: int = 5,
+) -> tuple[list[RetrievalResult], StageReport]:
+    """Run retrieval for each question and check if evidence is in top-k chunks.
+
+    Only evaluates questions that passed the parsing stage (if results provided).
+    """
+    from qdrant_client import AsyncQdrantClient
+
+    from rag_engine.ingestion.embedder import Embedder
+    from rag_engine.retrieval.reranker import Reranker
+
+    # Filter to questions that passed parsing
+    if parsing_results is not None:
+        passed_ids = {r.question_id for r in parsing_results if r.found}
+        items = [item for item in items if item.question_id in passed_ids]
+
+    if not items:
+        logger.warning("No questions passed parsing gate — skipping retrieval")
+        return [], StageReport(stage="retrieval", gate_passed=False)
+
+    embedder = Embedder()
+    reranker = Reranker()
+    client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
+
+    results: list[RetrievalResult] = []
+
+    try:
+        for batch_start in range(0, len(items), batch_size):
+            batch = items[batch_start : batch_start + batch_size]
+            logger.info(
+                "Retrieval batch %d-%d of %d questions",
+                batch_start + 1,
+                min(batch_start + len(batch), len(items)),
+                len(items),
+            )
+
+            for item in batch:
+                try:
+                    result = await _retrieve_and_check(
+                        item, client, embedder, reranker
+                    )
+                    results.append(result)
+                except Exception:
+                    logger.exception(
+                        "Retrieval failed for %s", item.question_id
+                    )
+                    results.append(RetrievalResult(question_id=item.question_id))
+    finally:
+        await client.close()
+
+    # Build report
+    total = len(results)
+    pass_5 = sum(1 for r in results if r.pass_at_5)
+    pass_10 = sum(1 for r in results if r.pass_at_10)
+    pass_20 = sum(1 for r in results if r.pass_at_20)
+
+    pass_10_rate = pass_10 / total if total else 0.0
+    gate_passed = pass_10_rate >= RETRIEVAL_GATE_THRESHOLD
+
+    report = StageReport(
+        stage="retrieval",
+        total_questions=total,
+        passed=pass_10,
+        failed=total - pass_10,
+        metric_averages={
+            "pass_at_5": round(pass_5 / total if total else 0.0, 4),
+            "pass_at_10": round(pass_10_rate, 4),
+            "pass_at_20": round(pass_20 / total if total else 0.0, 4),
+        },
+        gate_passed=gate_passed,
+        gate_threshold=RETRIEVAL_GATE_THRESHOLD,
+        gate_value=round(pass_10_rate, 4),
+    )
+
+    return results, report
+
+
+async def _retrieve_and_check(
+    item: FinanceBenchItem,
+    client: object,
+    embedder: object,
+    reranker: object,
+) -> RetrievalResult:
+    """Retrieve chunks for a question and check evidence overlap."""
+    from rag_engine.retrieval.search import hybrid_search
+
+    # Retrieve with a larger top_k to compute pass@5/10/20
+    # Use hybrid_search + rerank directly (skip LLM generation)
+    dense_vector = embedder.embed_query(item.question)  # type: ignore[union-attr]
+    sparse_vector = embedder.embed_query_sparse(item.question)  # type: ignore[union-attr]
+
+    results = await hybrid_search(
+        client=client,  # type: ignore[arg-type]
+        collection_name=settings.collection_name,
+        dense_vector=dense_vector,
+        sparse_vector=sparse_vector,
+        top_k=40,
+        company_name=item.company,
+    )
+
+    reranked = reranker.rerank(query=item.question, results=results, top_n=20)  # type: ignore[union-attr]
+    chunks = [s.text for s in reranked]
+
+    def _chunk_contains_evidence(chunk_texts: list[str]) -> bool:
+        if not item.evidence_text:
+            return True
+        # Check concatenated chunks — evidence often spans multiple 512-char chunks
+        combined = " ".join(chunk_texts)
+        found, _score = evidence_found(combined, item.evidence_text)
+        return found
+
+    return RetrievalResult(
+        question_id=item.question_id,
+        pass_at_5=_chunk_contains_evidence(chunks[:5]),
+        pass_at_10=_chunk_contains_evidence(chunks[:10]),
+        pass_at_20=_chunk_contains_evidence(chunks[:20]),
+        retrieved_chunks=chunks[:5],  # Store top 5 for inspection
+    )
+
+
+# --- Stage 3: Generation ---
+
+
+async def run_generation_stage(
+    items: list[FinanceBenchItem],
+    retrieval_results: list[RetrievalResult] | None = None,
+    concurrency: int = 0,
+) -> tuple[list[EvalResult], StageReport]:
+    """Run full RAG pipeline and score with LLM-as-judge metrics.
+
+    Only evaluates questions that passed the retrieval stage (if results provided).
+    """
+    # Filter to questions that passed retrieval (pass@10)
+    if retrieval_results is not None:
+        passed_ids = {r.question_id for r in retrieval_results if r.pass_at_10}
+        items = [item for item in items if item.question_id in passed_ids]
+
+    if not items:
+        logger.warning("No questions passed retrieval gate — skipping generation")
+        return [], StageReport(stage="generation", gate_passed=False)
+
+    conc = concurrency or settings.eval_concurrency
+    semaphore = asyncio.Semaphore(conc)
+    evaluator = MetricEvaluator()
+
+    async def process(item: FinanceBenchItem) -> EvalResult:
+        async with semaphore:
+            rag_output = await run_rag_pipeline(item)
+            return evaluate_single(item, rag_output, evaluator)
+
+    tasks = [process(item) for item in items]
+    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    eval_results: list[EvalResult] = []
+    for r in raw_results:
+        if isinstance(r, EvalResult):
+            eval_results.append(r)
+        else:
+            logger.error("Generation eval failed: %s", r)
+
+    # Build report
+    n = len(eval_results)
+    avg_faith = sum(r.metrics.faithfulness for r in eval_results) / n if n else 0.0
+    avg_rel = sum(r.metrics.answer_relevancy for r in eval_results) / n if n else 0.0
+
+    gate_passed = avg_faith >= GENERATION_GATE_THRESHOLD
+    passed_count = sum(
+        1 for r in eval_results
+        if r.metrics.faithfulness >= GENERATION_GATE_THRESHOLD
+    )
+
+    report = StageReport(
+        stage="generation",
+        total_questions=n,
+        passed=passed_count,
+        failed=n - passed_count,
+        metric_averages={
+            "avg_faithfulness": round(avg_faith, 4),
+            "avg_answer_relevancy": round(avg_rel, 4),
+        },
+        gate_passed=gate_passed,
+        gate_threshold=GENERATION_GATE_THRESHOLD,
+        gate_value=round(avg_faith, 4),
+    )
+
+    return eval_results, report
+
+
+async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
+    """Run a single question through the RAG pipeline."""
     from qdrant_client import AsyncQdrantClient
 
     from rag_engine.ingestion.embedder import Embedder
@@ -48,6 +359,7 @@ async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
         response = await retrieve(
             client=client,
             query=item.question,
+            company_name=item.company,
             embedder=Embedder(),
             reranker=Reranker(),
             generator=AnswerGenerator(),
@@ -90,91 +402,177 @@ def evaluate_single(
     )
 
 
+# --- Orchestrator ---
+
+
 async def run_eval(
     dataset_path: str | Path,
     results_dir: str | Path = "",
     max_questions: int = 0,
+    stage: str = "all",
+    batch_size: int = 5,
     concurrency: int = 0,
 ) -> EvalRunSummary:
-    """Run full evaluation: load data → RAG pipeline → metrics → save results."""
+    """Run cascading 3-stage evaluation.
+
+    Stages: parsing → retrieval → generation.
+    Each stage gates the next — questions that fail a stage are excluded.
+    """
     out_dir = Path(results_dir or settings.eval_results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    conc = concurrency or settings.eval_concurrency
-    semaphore = asyncio.Semaphore(conc)
-    evaluator = MetricEvaluator()
+    data_dir = Path(dataset_path).parent
+    pdf_dir = data_dir / "pdfs"
 
     items = load_dataset(dataset_path)
     if max_questions > 0:
         items = items[:max_questions]
 
-    logger.info("Running eval on %d questions (concurrency=%d)", len(items), conc)
-
-    async def process(item: FinanceBenchItem) -> EvalResult:
-        async with semaphore:
-            rag_output = await run_rag_pipeline(item)
-            return evaluate_single(item, rag_output, evaluator)
-
-    tasks = [process(item) for item in items]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
+    run_id = uuid.uuid4().hex[:12]
+    stage_reports: list[StageReport] = []
+    parsing_results: list[ParsingResult] | None = None
+    retrieval_results: list[RetrievalResult] | None = None
     eval_results: list[EvalResult] = []
-    for r in results:
-        if isinstance(r, EvalResult):
-            eval_results.append(r)
-        else:
-            logger.error("Eval task failed: %s", r)
 
-    # Compute averages
+    run_stages = (
+        ["parsing", "retrieval", "generation"] if stage == "all" else [stage]
+    )
+
+    # --- Stage 1: Parsing ---
+    if "parsing" in run_stages:
+        if not pdf_dir.exists():
+            logger.warning(
+                "PDF directory not found at %s. "
+                "Run: python -m rag_engine.eval.download --with-pdfs",
+                pdf_dir,
+            )
+        else:
+            logger.info("=== Stage 1: Parsing Evaluation ===")
+            parsing_results, parsing_report = run_parsing_stage(
+                items, pdf_dir, batch_size=batch_size
+            )
+            stage_reports.append(parsing_report)
+            _print_stage_report(parsing_report)
+
+            # Save parsing results
+            parsing_path = out_dir / f"{run_id}_parsing.json"
+            parsing_path.write_text(json.dumps(
+                [r.model_dump() for r in parsing_results], indent=2
+            ))
+            logger.info("Parsing results saved to %s", parsing_path)
+
+            if not parsing_report.gate_passed and stage == "all":
+                logger.warning(
+                    "Parsing gate FAILED (%.1f%% < %.1f%%). "
+                    "Subsequent stages may produce poor results.",
+                    parsing_report.gate_value * 100,
+                    parsing_report.gate_threshold * 100,
+                )
+
+    # --- Stage 2: Retrieval ---
+    if "retrieval" in run_stages:
+        logger.info("=== Stage 2: Retrieval Evaluation ===")
+        retrieval_results, retrieval_report = await run_retrieval_stage(
+            items,
+            parsing_results=parsing_results,
+            batch_size=batch_size,
+        )
+        stage_reports.append(retrieval_report)
+        _print_stage_report(retrieval_report)
+
+        # Save retrieval results
+        retrieval_path = out_dir / f"{run_id}_retrieval.json"
+        retrieval_path.write_text(json.dumps(
+            [r.model_dump() for r in retrieval_results], indent=2
+        ))
+        logger.info("Retrieval results saved to %s", retrieval_path)
+
+        if not retrieval_report.gate_passed and stage == "all":
+            logger.warning(
+                "Retrieval gate FAILED (%.1f%% < %.1f%%). "
+                "Generation stage will likely produce poor results.",
+                retrieval_report.gate_value * 100,
+                retrieval_report.gate_threshold * 100,
+            )
+
+    # --- Stage 3: Generation ---
+    if "generation" in run_stages:
+        logger.info("=== Stage 3: Generation Evaluation ===")
+        eval_results, generation_report = await run_generation_stage(
+            items,
+            retrieval_results=retrieval_results,
+            concurrency=concurrency,
+        )
+        stage_reports.append(generation_report)
+        _print_stage_report(generation_report)
+
+    # Build summary
     n = len(eval_results)
     avg_faith = sum(r.metrics.faithfulness for r in eval_results) / n if n else 0.0
     avg_rel = sum(r.metrics.answer_relevancy for r in eval_results) / n if n else 0.0
     avg_prec = sum(r.metrics.context_precision for r in eval_results) / n if n else 0.0
     avg_rec = sum(r.metrics.context_recall for r in eval_results) / n if n else 0.0
 
-    run_id = uuid.uuid4().hex[:12]
     summary = EvalRunSummary(
         run_id=run_id,
         timestamp=datetime.now(tz=UTC).isoformat(),
-        total_questions=n,
+        total_questions=len(items),
         avg_faithfulness=avg_faith,
         avg_answer_relevancy=avg_rel,
         avg_context_precision=avg_prec,
         avg_context_recall=avg_rec,
         results=eval_results,
+        stage_reports=stage_reports,
         config={
             "dataset": str(dataset_path),
             "max_questions": max_questions,
-            "concurrency": conc,
+            "stage": stage,
+            "batch_size": batch_size,
             "eval_model": settings.eval_model,
         },
     )
 
-    result_path = out_dir / f"{run_id}.json"
+    result_path = out_dir / f"{run_id}_summary.json"
     result_path.write_text(summary.model_dump_json(indent=2))
-    logger.info("Results saved to %s", result_path)
-    logger.info(
-        "Averages — faithfulness: %.3f, relevancy: %.3f, precision: %.3f, recall: %.3f",
-        avg_faith, avg_rel, avg_prec, avg_rec,
-    )
+    logger.info("Summary saved to %s", result_path)
 
     return summary
 
 
+def _print_stage_report(report: StageReport) -> None:
+    """Print a formatted stage report to the log."""
+    logger.info("--- %s Stage Report ---", report.stage.upper())
+    logger.info("  Total: %d | Passed: %d | Failed: %d", report.total_questions, report.passed, report.failed)
+    for metric, value in report.metric_averages.items():
+        logger.info("  %s: %.4f", metric, value)
+    if report.gate_threshold > 0:
+        status = "PASSED" if report.gate_passed else "FAILED"
+        logger.info(
+            "  Gate: %s (%.4f vs threshold %.4f)",
+            status, report.gate_value, report.gate_threshold,
+        )
+
+
 def main() -> None:
     """CLI entrypoint for running evaluations."""
-    parser = argparse.ArgumentParser(description="Run RAG evaluation")
+    parser = argparse.ArgumentParser(description="Run cascading 3-stage RAG evaluation")
     parser.add_argument(
-        "--split", choices=["dev", "test"], default="dev",
-        help="Which dataset split to evaluate (default: dev)",
+        "--stage",
+        choices=["parsing", "retrieval", "generation", "all"],
+        default="all",
+        help="Which stage(s) to run (default: all)",
     )
     parser.add_argument(
         "--max-questions", type=int, default=0,
         help="Limit to first N questions (0 = all)",
     )
     parser.add_argument(
+        "--batch-size", type=int, default=5,
+        help="Batch size for PDF processing (default: 5)",
+    )
+    parser.add_argument(
         "--concurrency", type=int, default=0,
-        help="Max concurrent evaluations (0 = use config default)",
+        help="Max concurrent generation evaluations (0 = use config default)",
     )
     parser.add_argument(
         "--results-dir", type=str, default="",
@@ -185,7 +583,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
 
     data_dir = Path(settings.eval_data_path)
-    dataset_path = data_dir / f"financebench_{args.split}.json"
+    dataset_path = data_dir / "financebench.json"
 
     if not dataset_path.exists():
         logger.error(
@@ -198,6 +596,8 @@ def main() -> None:
         dataset_path=dataset_path,
         results_dir=args.results_dir,
         max_questions=args.max_questions,
+        stage=args.stage,
+        batch_size=args.batch_size,
         concurrency=args.concurrency,
     ))
 

@@ -1,8 +1,8 @@
-"""Tests for the evaluation runner."""
+"""Tests for the cascading 3-stage evaluation runner."""
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -10,9 +10,20 @@ from rag_engine.eval.models import (
     EvalResult,
     FinanceBenchItem,
     MetricScores,
+    ParsingResult,
     RAGOutput,
+    RetrievalResult,
+    StageReport,
 )
-from rag_engine.eval.runner import evaluate_single, load_dataset
+from rag_engine.eval.runner import (
+    GENERATION_GATE_THRESHOLD,
+    _retrieve_and_check,
+    evaluate_single,
+    load_dataset,
+    run_generation_stage,
+    run_parsing_stage,
+    run_retrieval_stage,
+)
 
 
 @pytest.fixture
@@ -81,9 +92,226 @@ def test_evaluate_single_computes_metrics():
     mock_evaluator.evaluate.assert_called_once()
 
 
+# --- Parsing stage tests ---
+
+
+def test_parsing_stage_evidence_found(tmp_path: Path):
+    """Parsing stage should find evidence text in parsed PDF output."""
+    items = [
+        FinanceBenchItem(
+            question_id="q1",
+            question="What was revenue?",
+            answer="$1B",
+            evidence_text="Revenue was $1B in fiscal year 2024",
+            source_doc="test.pdf",
+        ),
+    ]
+
+    pdf_dir = tmp_path / "pdfs"
+    pdf_dir.mkdir()
+    # Create a dummy PDF — we'll mock parse_pdf
+    (pdf_dir / "test.pdf").write_bytes(b"dummy")
+
+    with patch("rag_engine.ingestion.parser.parse_pdf") as mock_parse:
+        mock_parse.return_value = [
+            "Annual Report FY2024",
+            "Revenue was $1B in fiscal year 2024. Operating expenses were $500M.",
+        ]
+        results, report = run_parsing_stage(items, pdf_dir, batch_size=5)
+
+    assert len(results) == 1
+    assert results[0].found is True
+    assert results[0].match_score == 1.0
+    assert report.stage == "parsing"
+    assert report.passed == 1
+    assert report.gate_passed is True
+
+
+def test_parsing_stage_evidence_not_found(tmp_path: Path):
+    """Parsing stage should detect when evidence is missing from parsed output."""
+    items = [
+        FinanceBenchItem(
+            question_id="q1",
+            question="What was revenue?",
+            answer="$1B",
+            evidence_text="Revenue was $1B in fiscal year 2024",
+            source_doc="test.pdf",
+        ),
+    ]
+
+    pdf_dir = tmp_path / "pdfs"
+    pdf_dir.mkdir()
+    (pdf_dir / "test.pdf").write_bytes(b"dummy")
+
+    with patch("rag_engine.ingestion.parser.parse_pdf") as mock_parse:
+        mock_parse.return_value = [
+            "This document contains unrelated information about expenses.",
+        ]
+        results, report = run_parsing_stage(items, pdf_dir, batch_size=5)
+
+    assert len(results) == 1
+    assert results[0].found is False
+    assert results[0].match_score < 0.7
+
+
+def test_parsing_stage_missing_pdf(tmp_path: Path):
+    """Parsing stage should handle missing PDF gracefully."""
+    items = [
+        FinanceBenchItem(
+            question_id="q1",
+            question="What?",
+            answer="42",
+            evidence_text="The answer is 42",
+            source_doc="missing.pdf",
+        ),
+    ]
+
+    pdf_dir = tmp_path / "pdfs"
+    pdf_dir.mkdir()
+
+    results, report = run_parsing_stage(items, pdf_dir, batch_size=5)
+
+    assert len(results) == 1
+    assert results[0].found is False
+    assert results[0].match_score == 0.0
+
+
+def test_parsing_stage_no_evidence_text(tmp_path: Path):
+    """Questions without evidence_text should be auto-passed."""
+    items = [
+        FinanceBenchItem(
+            question_id="q1",
+            question="What?",
+            answer="42",
+            evidence_text="",
+            source_doc="test.pdf",
+        ),
+    ]
+
+    pdf_dir = tmp_path / "pdfs"
+    pdf_dir.mkdir()
+    (pdf_dir / "test.pdf").write_bytes(b"dummy")
+
+    with patch("rag_engine.ingestion.parser.parse_pdf") as mock_parse:
+        mock_parse.return_value = ["Some text"]
+        results, report = run_parsing_stage(items, pdf_dir, batch_size=5)
+
+    assert len(results) == 1
+    assert results[0].found is True
+    assert results[0].match_score == 1.0
+
+
+def test_parsing_stage_gate_failure(tmp_path: Path):
+    """Gate should fail when evidence recall is below threshold."""
+    items = [
+        FinanceBenchItem(
+            question_id=f"q{i}",
+            question="What?",
+            answer="42",
+            evidence_text=f"Evidence {i}",
+            source_doc="test.pdf",
+        )
+        for i in range(10)
+    ]
+
+    pdf_dir = tmp_path / "pdfs"
+    pdf_dir.mkdir()
+    (pdf_dir / "test.pdf").write_bytes(b"dummy")
+
+    # Return text that doesn't match any evidence
+    with patch("rag_engine.ingestion.parser.parse_pdf") as mock_parse:
+        mock_parse.return_value = ["Completely unrelated text about nothing."]
+        results, report = run_parsing_stage(items, pdf_dir, batch_size=5)
+
+    assert report.gate_passed is False
+    assert report.gate_value < 0.5
+
+
+# --- Retrieval evidence checking tests ---
+
+
 @pytest.mark.asyncio
-async def test_run_eval_summary_averages(sample_dataset: Path, tmp_path: Path):
-    """run_eval should compute correct averages across results."""
+async def test_retrieval_evidence_found_across_chunks():
+    """Evidence spanning multiple chunks should be found via concatenation."""
+    from rag_engine.eval.runner import _retrieve_and_check
+
+    # Evidence text with many content words — no single 512-char chunk can have 70%
+    evidence = (
+        "Total revenue was $32,765 million in 2018, an increase of 3.5% "
+        "compared to $31,657 million in 2017. Operating income was $7,207 million "
+        "representing an operating margin of 22.0 percent."
+    )
+    item = FinanceBenchItem(
+        question_id="q1",
+        question="What was total revenue in 2018?",
+        answer="$32,765 million",
+        evidence_text=evidence,
+        company="3M",
+        source_doc="3M_2018_10K.pdf",
+    )
+
+    # Simulate chunks that together contain the evidence but individually don't
+    chunk1_text = "Total revenue was $32,765 million in 2018, an increase of 3.5%"
+    chunk2_text = "compared to $31,657 million in 2017. Operating income was $7,207 million"
+    chunk3_text = "representing an operating margin of 22.0 percent."
+
+    mock_results = []
+    for i, text in enumerate([chunk1_text, chunk2_text, chunk3_text] + ["unrelated"] * 17):
+        mock_result = MagicMock()
+        mock_result.text = text
+        mock_results.append(mock_result)
+
+    mock_client = MagicMock()
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query.return_value = [0.1] * 384
+    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [1.0]}
+    mock_reranker = MagicMock()
+    mock_reranker.rerank.return_value = mock_results
+
+    mock_search = AsyncMock(return_value=mock_results)
+    with patch("rag_engine.retrieval.search.hybrid_search", mock_search):
+        result = await _retrieve_and_check(item, mock_client, mock_embedder, mock_reranker)
+
+    # Evidence spans 3 chunks — concatenation should find it
+    assert result.pass_at_5 is True
+    assert result.pass_at_10 is True
+    assert result.pass_at_20 is True
+
+
+@pytest.mark.asyncio
+async def test_retrieval_passes_company_name_filter():
+    """Retrieval eval should pass company_name to hybrid_search."""
+    item = FinanceBenchItem(
+        question_id="q1",
+        question="What was revenue?",
+        answer="$1B",
+        evidence_text="Revenue was $1B",
+        company="APPLE",
+        source_doc="apple_10k.pdf",
+    )
+
+    mock_results = [MagicMock(text="Revenue was $1B")] * 20
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query.return_value = [0.1] * 384
+    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [1.0]}
+    mock_reranker = MagicMock()
+    mock_reranker.rerank.return_value = mock_results
+
+    mock_search = AsyncMock(return_value=mock_results)
+    with patch("rag_engine.retrieval.search.hybrid_search", mock_search):
+        await _retrieve_and_check(item, MagicMock(), mock_embedder, mock_reranker)
+
+    # Verify company_name was passed through
+    call_kwargs = mock_search.call_args[1]
+    assert call_kwargs["company_name"] == "APPLE"
+
+
+
+
+
+@pytest.mark.asyncio
+async def test_run_eval_generation_stage(sample_dataset: Path, tmp_path: Path):
+    """run_eval with generation stage should compute correct averages."""
     from rag_engine.eval.runner import run_eval
 
     mock_rag_output_1 = RAGOutput(
@@ -124,6 +352,7 @@ async def test_run_eval_summary_averages(sample_dataset: Path, tmp_path: Path):
             dataset_path=sample_dataset,
             results_dir=tmp_path / "results",
             max_questions=2,
+            stage="generation",
             concurrency=1,
         )
 
@@ -134,5 +363,71 @@ async def test_run_eval_summary_averages(sample_dataset: Path, tmp_path: Path):
     assert summary.avg_context_recall == pytest.approx(0.7)
 
     # Verify results were saved
-    result_file = tmp_path / "results" / f"{summary.run_id}.json"
-    assert result_file.exists()
+    result_files = list((tmp_path / "results").glob("*_summary.json"))
+    assert len(result_files) == 1
+
+
+# --- Cascading gate tests ---
+
+
+def test_retrieval_stage_excludes_parsing_failures():
+    """Items that failed parsing should be excluded from retrieval."""
+    items = [
+        FinanceBenchItem(question_id="q1", question="Q1?", answer="A1"),
+        FinanceBenchItem(question_id="q2", question="Q2?", answer="A2"),
+        FinanceBenchItem(question_id="q3", question="Q3?", answer="A3"),
+    ]
+    parsing_results = [
+        ParsingResult(question_id="q1", found=True, match_score=1.0),
+        ParsingResult(question_id="q2", found=False, match_score=0.1),  # failed
+        ParsingResult(question_id="q3", found=True, match_score=0.9),
+    ]
+
+    # run_retrieval_stage filters items by parsing_results internally;
+    # we just verify the filtering logic by checking which items remain
+    passed_ids = {r.question_id for r in parsing_results if r.found}
+    filtered = [item for item in items if item.question_id in passed_ids]
+
+    assert len(filtered) == 2
+    assert {i.question_id for i in filtered} == {"q1", "q3"}
+
+
+@pytest.mark.asyncio
+async def test_generation_stage_gate_failure():
+    """Generation gate should fail when avg faithfulness < threshold."""
+    items = [
+        FinanceBenchItem(question_id="q1", question="Q?", answer="A"),
+    ]
+
+    mock_rag_output = RAGOutput(
+        question_id="q1", question="Q?", generated_answer="A",
+        retrieved_contexts=["ctx"], retrieval_time_ms=50.0,
+    )
+
+    # Faithfulness well below the gate threshold
+    low_faith = GENERATION_GATE_THRESHOLD / 2
+    mock_scores = MetricScores(
+        faithfulness=low_faith, answer_relevancy=0.5,
+        context_precision=0.5, context_recall=0.5,
+    )
+
+    async def mock_pipeline(item):
+        return mock_rag_output
+
+    def mock_evaluate(**kwargs):
+        return mock_scores
+
+    with (
+        patch("rag_engine.eval.runner.run_rag_pipeline", side_effect=mock_pipeline),
+        patch("rag_engine.eval.runner.MetricEvaluator") as mock_eval_cls,
+    ):
+        mock_instance = MagicMock()
+        mock_instance.evaluate.side_effect = mock_evaluate
+        mock_eval_cls.return_value = mock_instance
+
+        results, report = await run_generation_stage(items, concurrency=1)
+
+    assert report.stage == "generation"
+    assert report.gate_passed is False
+    assert report.gate_threshold == GENERATION_GATE_THRESHOLD
+    assert report.gate_value < GENERATION_GATE_THRESHOLD

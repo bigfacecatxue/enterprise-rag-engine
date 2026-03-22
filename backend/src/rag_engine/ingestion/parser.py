@@ -1,4 +1,4 @@
-"""PDF parsing using pdfminer (lightweight, no OCR dependencies)."""
+"""PDF parsing using pdfplumber (lightweight, excellent table extraction)."""
 
 from __future__ import annotations
 
@@ -13,22 +13,18 @@ def generate_document_id(file_path: str, company_name: str = "") -> str:
 
 
 def parse_pdf(file_path: str) -> list[str]:
-    """Parse a PDF file and return a list of text elements.
+    """Parse a PDF file and return a list of text elements (one per page).
 
-    Uses pdfminer directly for lightweight text extraction.
-    Works well for text-based PDFs (SEC filings, reports).
+    Uses pdfplumber's extract_text() which preserves reading order and
+    table layout including numerical values. Works well for digitally-generated
+    PDFs (SEC filings, reports).
     """
-    from pdfminer.high_level import extract_pages  # noqa: I001
-    from pdfminer.layout import LTTextContainer
+    import pdfplumber
 
     texts: list[str] = []
-    for page_layout in extract_pages(file_path):
-        page_texts: list[str] = []
-        for element in page_layout:
-            if isinstance(element, LTTextContainer):
-                text = element.get_text().strip()
-                if text:
-                    page_texts.append(text)
-        if page_texts:
-            texts.append("\n".join(page_texts))
+    with pdfplumber.open(file_path) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text()
+            if text and text.strip():
+                texts.append(text)
     return texts

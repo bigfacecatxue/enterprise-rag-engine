@@ -37,6 +37,42 @@ class MetricScores(BaseModel):
     context_recall: float = 0.0
 
 
+# --- Stage-level models ---
+
+
+class ParsingResult(BaseModel):
+    """Result of checking whether evidence text was found in parsed PDF output."""
+
+    question_id: str
+    evidence_text: str = ""
+    found: bool = False
+    match_score: float = 0.0
+    parsed_text_snippet: str = ""
+
+
+class RetrievalResult(BaseModel):
+    """Result of checking whether retrieval found the right chunks."""
+
+    question_id: str
+    pass_at_5: bool = False
+    pass_at_10: bool = False
+    pass_at_20: bool = False
+    retrieved_chunks: list[str] = Field(default_factory=list)
+
+
+class StageReport(BaseModel):
+    """Summary report for a single evaluation stage."""
+
+    stage: str
+    total_questions: int = 0
+    passed: int = 0
+    failed: int = 0
+    metric_averages: dict[str, float] = Field(default_factory=dict)
+    gate_passed: bool = True
+    gate_threshold: float = 0.0
+    gate_value: float = 0.0
+
+
 class EvalResult(BaseModel):
     """Full evaluation result for a single question."""
 
@@ -60,4 +96,5 @@ class EvalRunSummary(BaseModel):
     avg_context_precision: float = 0.0
     avg_context_recall: float = 0.0
     results: list[EvalResult] = Field(default_factory=list)
+    stage_reports: list[StageReport] = Field(default_factory=list)
     config: dict = Field(default_factory=dict)

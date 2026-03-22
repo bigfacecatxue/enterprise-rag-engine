@@ -8,6 +8,7 @@ from rag_engine.eval.metrics import (
     _cosine_similarity,
     _parse_float,
     _parse_json_list,
+    evidence_found,
 )
 
 
@@ -70,6 +71,73 @@ def test_cosine_similarity_zero_vector():
     assert _cosine_similarity([0, 0], [1, 1]) == 0.0
 
 
+# --- evidence_found tests ---
+
+
+def test_evidence_found_exact_match():
+    parsed = "The company reported revenue of $1B in fiscal year 2024."
+    evidence = "revenue of $1B"
+    found, score = evidence_found(parsed, evidence)
+    assert found is True
+    assert score == 1.0
+
+
+def test_evidence_found_case_insensitive():
+    parsed = "REVENUE WAS $1 BILLION IN FY2024."
+    evidence = "revenue was $1 billion"
+    found, score = evidence_found(parsed, evidence)
+    assert found is True
+    assert score == 1.0
+
+
+def test_evidence_found_whitespace_normalization():
+    parsed = "Revenue   was\n$1B   in  fiscal   year."
+    evidence = "Revenue was $1B in fiscal year."
+    found, score = evidence_found(parsed, evidence)
+    assert found is True
+    assert score == 1.0
+
+
+def test_evidence_found_not_present():
+    parsed = "The company reported expenses of $500M."
+    evidence = "revenue of $1B in fiscal year 2024"
+    found, score = evidence_found(parsed, evidence)
+    assert found is False
+    assert score < 0.7
+
+
+def test_evidence_found_empty_evidence():
+    found, score = evidence_found("some text", "")
+    assert found is False
+    assert score == 0.0
+
+
+def test_evidence_found_empty_parsed():
+    found, score = evidence_found("", "some evidence")
+    assert found is False
+    assert score == 0.0
+
+
+def test_evidence_found_fuzzy_partial():
+    parsed = "Revenue reached approximately $1.0 billion in FY2024, representing growth."
+    evidence = "Revenue reached $1.0 billion in FY2024"
+    found, score = evidence_found(parsed, evidence)
+    assert found is True
+    assert score >= 0.7
+
+
+def test_evidence_found_scattered_fragments_rejected():
+    """Scattered single-character matches should NOT produce a high score."""
+    parsed = (
+        "The board approved a new strategy for growth in the Asia-Pacific region. "
+        "Operating expenses were reduced by 15% year-over-year."
+    )
+    evidence = "revenue was $1B"
+    found, score = evidence_found(parsed, evidence)
+    assert found is False
+    assert score < 0.7
+
+
 # --- Faithfulness ---
 
 
@@ -108,6 +176,16 @@ def test_faithfulness_empty_contexts():
 def test_faithfulness_empty_answer():
     evaluator = _mock_evaluator([])
     score = evaluator.faithfulness("Q?", "", ["context"])
+    assert score == 0.0
+
+
+def test_faithfulness_mismatched_verdicts_length():
+    """If LLM returns fewer verdicts than claims, return 0.0."""
+    evaluator = _mock_evaluator([
+        json.dumps(["Claim A", "Claim B", "Claim C"]),  # 3 claims
+        json.dumps([True, False]),  # only 2 verdicts
+    ])
+    score = evaluator.faithfulness("Q?", "Answer", ["context"])
     assert score == 0.0
 
 
@@ -166,6 +244,13 @@ def test_context_precision_empty():
     assert score == 0.0
 
 
+def test_context_precision_mismatched_relevance_length():
+    """If LLM returns fewer relevance booleans than contexts, return 0.0."""
+    evaluator = _mock_evaluator([json.dumps([True])])  # 1 bool for 3 contexts
+    score = evaluator.context_precision("Q?", ["c1", "c2", "c3"], "answer")
+    assert score == 0.0
+
+
 # --- Context Recall ---
 
 
@@ -195,6 +280,28 @@ def test_context_recall_empty_ground_truth():
     evaluator = _mock_evaluator([])
     score = evaluator.context_recall("Q?", ["ctx"], "")
     assert score == 0.0
+
+
+def test_context_recall_mismatched_attributable_length():
+    """If LLM returns fewer attributable booleans than claims, return 0.0."""
+    evaluator = _mock_evaluator([
+        json.dumps({
+            "claims": ["Claim A", "Claim B", "Claim C"],
+            "attributable": [True, False],  # only 2 for 3 claims
+        }),
+    ])
+    score = evaluator.context_recall("Q?", ["ctx"], "ground truth")
+    assert score == 0.0
+
+
+# --- Cosine similarity edge cases ---
+
+
+def test_cosine_similarity_mismatched_dimensions():
+    """Mismatched vector lengths should raise ValueError."""
+    import pytest
+    with pytest.raises(ValueError):
+        _cosine_similarity([1, 0, 0], [1, 0])
 
 
 # --- Evaluate (aggregate) ---

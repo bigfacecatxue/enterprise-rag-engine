@@ -17,6 +17,82 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def evidence_found(parsed_text: str, evidence_text: str) -> tuple[bool, float]:
+    """Check if key content from evidence_text is present in parsed_text.
+
+    Returns (found, content_recall) where content_recall is 0.0-1.0.
+
+    Measures **content word recall**: what fraction of meaningful words
+    (numbers, financial terms, long words) from the evidence appear in the
+    parsed text. This correctly ignores trivial formatting differences
+    (extra whitespace, page numbers, reordering) that don't affect
+    downstream retrieval or generation quality.
+    """
+    if not evidence_text or not parsed_text:
+        return False, 0.0
+
+    norm_parsed = " ".join(parsed_text.lower().split())
+    norm_evidence = " ".join(evidence_text.lower().split())
+
+    # Fast path: exact containment
+    if norm_evidence in norm_parsed:
+        return True, 1.0
+
+    # Extract content words from evidence (skip stopwords and trivial tokens)
+    evidence_words = norm_evidence.split()
+    content_words = _extract_content_words(evidence_words)
+
+    if not content_words:
+        return True, 1.0
+
+    # Build a word set from the parsed text for O(1) lookups
+    parsed_word_set = set(norm_parsed.split())
+
+    # Count how many content words appear in parsed text
+    found_count = sum(1 for w in content_words if w in parsed_word_set)
+    recall = found_count / len(content_words)
+
+    found = recall >= 0.7
+    return found, round(recall, 4)
+
+
+# Common English stopwords + single-char tokens to skip during content matching
+_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
+    "of", "with", "by", "from", "as", "is", "was", "are", "were", "be",
+    "been", "being", "have", "has", "had", "do", "does", "did", "will",
+    "would", "could", "should", "may", "might", "shall", "can", "not",
+    "no", "nor", "so", "if", "than", "that", "this", "these", "those",
+    "it", "its", "we", "our", "us", "they", "their", "them", "he", "she",
+    "his", "her", "who", "which", "what", "when", "where", "how", "all",
+    "each", "both", "more", "most", "other", "some", "such", "only",
+    "also", "into", "over", "after", "before", "between", "through",
+    "during", "about", "up", "out", "then", "per", "any",
+})
+
+
+def _extract_content_words(words: list[str]) -> list[str]:
+    """Extract meaningful content words from evidence, skipping stopwords.
+
+    Keeps: numbers (including formatted like $1,234), financial terms,
+    and words with 4+ characters. This focuses the recall metric on
+    information that matters for downstream RAG quality.
+    """
+    content: list[str] = []
+    for w in words:
+        # Strip common punctuation for classification, but keep original for matching
+        clean = w.strip(".,;:!?()[]\"'")
+        if not clean:
+            continue
+        # Always keep tokens containing digits (financial numbers)
+        if any(c.isdigit() for c in clean):
+            content.append(clean)
+        # Keep words that are not stopwords and have meaningful length
+        elif clean not in _STOPWORDS and len(clean) >= 3:
+            content.append(clean)
+    return content
+
+
 class MetricEvaluator:
     """Computes RAGAS-style metrics using Claude API calls."""
 
@@ -90,6 +166,9 @@ class MetricEvaluator:
         verdicts = _parse_json_list(verdicts_raw)
 
         if not verdicts:
+            return 0.0
+
+        if len(verdicts) != len(claims):
             return 0.0
 
         supported = sum(1 for v in verdicts if v is True)
@@ -178,6 +257,9 @@ class MetricEvaluator:
         if not relevance:
             return 0.0
 
+        if len(relevance) != len(contexts):
+            return 0.0
+
         # Compute MAP-style average precision
         relevant_count = 0
         precision_sum = 0.0
@@ -223,6 +305,9 @@ class MetricEvaluator:
             return 0.0
 
         if not claims or not attributable:
+            return 0.0
+
+        if len(attributable) != len(claims):
             return 0.0
 
         supported = sum(1 for a in attributable if a is True)
@@ -285,7 +370,7 @@ def _parse_float(text: str) -> float:
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two vectors."""
-    dot = sum(x * y for x, y in zip(a, b, strict=False))
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
     norm_a = sum(x * x for x in a) ** 0.5
     norm_b = sum(x * x for x in b) ** 0.5
     if norm_a == 0 or norm_b == 0:
