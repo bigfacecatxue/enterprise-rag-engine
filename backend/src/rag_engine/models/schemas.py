@@ -18,6 +18,7 @@ class ChunkMetadata(BaseModel):
     page_number: int = 0
     chunk_type: str = "child"  # "parent" or "child"
     parent_id: str | None = None
+    content_type: str = "text"  # "text", "table", or "mixed"
 
 
 class Chunk(BaseModel):

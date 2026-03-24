@@ -17,6 +17,9 @@ def load_cached_texts(cache_dir: str, document_id: str) -> list[str] | None:
         return None
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if data.get("format") != "pymupdf4llm":
+            logger.info("Stale cache (old parser format), re-parsing: %s", document_id)
+            return None
         texts = data["texts"]
         logger.info("Parse cache hit: %s (%d pages)", document_id, len(texts))
         return texts
@@ -36,6 +39,7 @@ def save_cached_texts(
             "document_id": document_id,
             "source_file": source_file,
             "page_count": len(texts),
+            "format": "pymupdf4llm",
             "texts": texts,
         }
         cache_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")

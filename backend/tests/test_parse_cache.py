@@ -43,7 +43,22 @@ class TestCacheFunctions:
         assert data["document_id"] == "doc123"
         assert data["source_file"] == "report.pdf"
         assert data["page_count"] == 2
+        assert data["format"] == "pymupdf4llm"
         assert data["texts"] == ["p1", "p2"]
+
+    def test_old_format_cache_triggers_miss(self, tmp_path):
+        """Cache entries without format='pymupdf4llm' should be treated as stale."""
+        cache_file = tmp_path / "doc123.json"
+        old_data = {
+            "document_id": "doc123",
+            "source_file": "test.pdf",
+            "page_count": 1,
+            "texts": ["old parsed text"],
+        }
+        cache_file.write_text(json.dumps(old_data))
+
+        result = load_cached_texts(str(tmp_path), "doc123")
+        assert result is None
 
 
 class TestPipelineCacheIntegration:

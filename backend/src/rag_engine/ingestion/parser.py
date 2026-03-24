@@ -1,4 +1,4 @@
-"""PDF parsing using pdfplumber (lightweight, excellent table extraction)."""
+"""PDF parsing using pymupdf4llm (markdown output with table structure)."""
 
 from __future__ import annotations
 
@@ -13,18 +13,18 @@ def generate_document_id(file_path: str, company_name: str = "") -> str:
 
 
 def parse_pdf(file_path: str) -> list[str]:
-    """Parse a PDF file and return a list of text elements (one per page).
+    """Parse a PDF file and return a list of markdown texts (one per page).
 
-    Uses pdfplumber's extract_text() which preserves reading order and
-    table layout including numerical values. Works well for digitally-generated
-    PDFs (SEC filings, reports).
+    Uses pymupdf4llm to produce clean markdown with table formatting
+    (| col | col | syntax). Works well for digitally-generated PDFs
+    (SEC filings, reports).
     """
-    import pdfplumber
+    import pymupdf4llm
 
+    pages = pymupdf4llm.to_markdown(file_path, page_chunks=True)
     texts: list[str] = []
-    with pdfplumber.open(file_path) as pdf:
-        for page in pdf.pages:
-            text = page.extract_text()
-            if text and text.strip():
-                texts.append(text)
+    for page in pages:
+        text = page["text"]
+        if text and text.strip():
+            texts.append(text)
     return texts

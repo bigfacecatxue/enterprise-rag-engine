@@ -1,4 +1,14 @@
-from rag_engine.ingestion.chunker import create_chunks
+import uuid
+
+from rag_engine.ingestion.chunker import (
+    _merge_cross_page_tables,
+    _segment_blocks,
+    _split_table,
+    create_chunks,
+)
+
+
+# --- Existing tests (unchanged behavior) ---
 
 
 def test_create_chunks_empty_input():
@@ -60,9 +70,125 @@ def test_create_chunks_child_references_parent():
 
 def test_create_chunks_ids_are_valid_uuids():
     """All chunk IDs should be valid UUIDs."""
-    import uuid
-
     texts = ["Test content for chunking."]
     chunks = create_chunks(texts, document_id="mydoc", source_file="test.pdf")
     for chunk in chunks:
         uuid.UUID(chunk.id)  # raises if not a valid UUID
+
+
+# --- Table-aware tests ---
+
+
+def test_segment_blocks_detects_tables():
+    """Should split text into text and table blocks."""
+    text = "Some prose.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nMore prose."
+    blocks = _segment_blocks(text)
+
+    types = [t for _, t in blocks]
+    assert "table" in types
+    assert "text" in types
+
+
+def test_segment_blocks_pure_text():
+    """Text without tables should be a single text block."""
+    text = "Just some text.\n\nMore text here."
+    blocks = _segment_blocks(text)
+    assert all(t == "text" for _, t in blocks)
+
+
+def test_split_table_small_table_intact():
+    """A small table should not be split."""
+    table = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |"
+    result = _split_table(table, max_size=1000)
+    assert len(result) == 1
+    assert result[0] == table
+
+
+def test_split_table_preserves_header():
+    """Each split piece should start with the header row."""
+    rows = ["| A | B |", "|---|---|"]
+    for i in range(20):
+        rows.append(f"| {i} | val{i} |")
+    table = "\n".join(rows)
+
+    result = _split_table(table, max_size=100)
+    assert len(result) > 1
+    for piece in result:
+        assert piece.startswith("| A | B |")
+        assert "|---|---|" in piece
+
+
+def test_split_table_no_mid_row_split():
+    """Table splits should happen at row boundaries only."""
+    rows = ["| Col1 | Col2 |", "|---|---|"]
+    for i in range(10):
+        rows.append(f"| value_{i}_aaaa | value_{i}_bbbb |")
+    table = "\n".join(rows)
+
+    result = _split_table(table, max_size=150)
+    for piece in result:
+        lines = piece.strip().split("\n")
+        for line in lines:
+            stripped = line.strip()
+            if stripped:
+                assert stripped.startswith("|") and stripped.endswith("|")
+
+
+def test_merge_cross_page_tables():
+    """Tables spanning page boundaries should be merged."""
+    page1 = "Some text.\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+    page2 = "| 3 | 4 |\n| 5 | 6 |\n\nMore text."
+    result = _merge_cross_page_tables([page1, page2])
+
+    # The table rows should be contiguous (no double newline between them)
+    assert "| 2 |\n| 3 |" in result
+
+
+def test_merge_no_cross_page_table():
+    """Pages without spanning tables should join with double newline."""
+    page1 = "Some text on page 1."
+    page2 = "Some text on page 2."
+    result = _merge_cross_page_tables([page1, page2])
+    assert "\n\n" in result
+
+
+def test_table_chunk_has_table_content_type():
+    """Chunks containing only table content should have content_type='table'."""
+    texts = ["| Revenue | 100 |\n|---|---|\n| Cost | 50 |"]
+    chunks = create_chunks(
+        texts,
+        document_id="doc1",
+        source_file="test.pdf",
+        parent_chunk_size=2048,
+        child_chunk_size=2048,
+    )
+    children = [c for c in chunks if c.metadata.chunk_type == "child"]
+    assert any(c.metadata.content_type == "table" for c in children)
+
+
+def test_mixed_content_parent_type():
+    """A parent with both text and table children should be 'mixed'."""
+    texts = [
+        "Some introductory text about revenue.\n\n"
+        "| Revenue | 2022 | 2021 |\n|---|---|---|\n| Total | 100 | 90 |\n\n"
+        "More analysis text follows the table."
+    ]
+    chunks = create_chunks(
+        texts,
+        document_id="doc1",
+        source_file="test.pdf",
+        parent_chunk_size=8000,
+        child_chunk_size=2000,
+    )
+    parents = [c for c in chunks if c.metadata.chunk_type == "parent"]
+    assert len(parents) >= 1
+    # Parent should be "mixed" since it contains both text and table
+    assert any(p.metadata.content_type == "mixed" for p in parents)
+
+
+def test_text_only_content_type():
+    """Chunks without tables should have content_type='text'."""
+    texts = ["Just regular text content without any tables."]
+    chunks = create_chunks(texts, document_id="doc1", source_file="test.pdf")
+    for chunk in chunks:
+        assert chunk.metadata.content_type == "text"

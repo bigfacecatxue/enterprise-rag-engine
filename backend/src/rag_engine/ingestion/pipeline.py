@@ -146,6 +146,7 @@ def _build_points(
                 "page_number": chunk.metadata.page_number,
                 "chunk_type": chunk.metadata.chunk_type,
                 "parent_id": chunk.metadata.parent_id,
+                "content_type": chunk.metadata.content_type,
             },
         )
         points.append(point)
