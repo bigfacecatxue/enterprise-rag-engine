@@ -269,7 +269,11 @@ async def test_retrieval_evidence_found_across_chunks():
     mock_reranker.rerank.return_value = mock_results
 
     mock_search = AsyncMock(return_value=mock_results)
-    with patch("rag_engine.retrieval.search.hybrid_search", mock_search):
+    mock_expand = AsyncMock(return_value=mock_results)
+    with (
+        patch("rag_engine.retrieval.search.hybrid_search", mock_search),
+        patch("rag_engine.retrieval.search.expand_to_parents", mock_expand),
+    ):
         result = await _retrieve_and_check(item, mock_client, mock_embedder, mock_reranker)
 
     # Evidence spans 3 chunks — concatenation should find it
@@ -298,7 +302,11 @@ async def test_retrieval_passes_company_name_filter():
     mock_reranker.rerank.return_value = mock_results
 
     mock_search = AsyncMock(return_value=mock_results)
-    with patch("rag_engine.retrieval.search.hybrid_search", mock_search):
+    mock_expand = AsyncMock(return_value=mock_results)
+    with (
+        patch("rag_engine.retrieval.search.hybrid_search", mock_search),
+        patch("rag_engine.retrieval.search.expand_to_parents", mock_expand),
+    ):
         await _retrieve_and_check(item, MagicMock(), mock_embedder, mock_reranker)
 
     # Verify company_name was passed through

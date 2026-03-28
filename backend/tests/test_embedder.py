@@ -2,6 +2,39 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from rag_engine.ingestion.embedder import strip_markdown_for_embedding
+
+
+# --- strip_markdown_for_embedding tests ---
+
+
+def test_strip_markdown_for_embedding_table():
+    md = "| Revenue | 2022 |\n|---|---|\n| Total | 100 |"
+    result = strip_markdown_for_embedding(md)
+    assert "|" not in result
+    assert "---" not in result
+    assert "Revenue" in result
+    assert "100" in result
+
+
+def test_strip_markdown_for_embedding_mixed_content():
+    md = "# Summary\n\n**Revenue** grew to $1B.\n\n| Year | Amount |\n|---|---|\n| 2024 | $1B |"
+    result = strip_markdown_for_embedding(md)
+    assert "Summary" in result
+    assert "Revenue" in result
+    assert "$1B" in result
+    assert "|" not in result
+    assert "#" not in result
+    assert "**" not in result
+
+
+def test_strip_markdown_for_embedding_plain_text():
+    text = "Revenue was $1 billion in fiscal year 2024."
+    assert strip_markdown_for_embedding(text) == text
+
+
+# --- Embedder tests ---
+
 
 def test_embed_texts_returns_list_of_lists(mock_embedder):
     """embed_texts should return a list of float lists."""

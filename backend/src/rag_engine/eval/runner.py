@@ -239,7 +239,7 @@ async def _retrieve_and_check(
     reranker: object,
 ) -> RetrievalResult:
     """Retrieve chunks for a question and check evidence overlap."""
-    from rag_engine.retrieval.search import hybrid_search
+    from rag_engine.retrieval.search import expand_to_parents, hybrid_search
 
     # Retrieve with a larger top_k to compute pass@5/10/20
     # Use hybrid_search + rerank directly (skip LLM generation)
@@ -256,6 +256,13 @@ async def _retrieve_and_check(
     )
 
     reranked = reranker.rerank(query=item.question, results=results, top_n=20)  # type: ignore[union-attr]
+
+    # Expand child chunks to parent text for richer context
+    reranked = await expand_to_parents(
+        client=client,  # type: ignore[arg-type]
+        collection_name=settings.collection_name,
+        results=reranked,
+    )
     chunks = [s.text for s in reranked]
 
     def _chunk_contains_evidence(chunk_texts: list[str]) -> bool:

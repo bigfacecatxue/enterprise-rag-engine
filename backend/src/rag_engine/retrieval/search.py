@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
 from qdrant_client import AsyncQdrantClient, models
 
 from rag_engine.models.schemas import ChunkMetadata, SearchResult
+
+logger = logging.getLogger(__name__)
 
 
 async def hybrid_search(
@@ -80,3 +84,85 @@ async def hybrid_search(
         )
 
     return search_results
+
+
+async def expand_to_parents(
+    client: AsyncQdrantClient,
+    collection_name: str,
+    results: list[SearchResult],
+) -> list[SearchResult]:
+    """Replace child chunk text with parent chunk text.
+
+    Looks up each child's parent_id in Qdrant and substitutes the parent text.
+    Deduplicates: if multiple children share a parent, only the highest-scored
+    child is kept (with the parent's text). Children without a parent_id are
+    kept as-is.
+    """
+    if not results:
+        return results
+
+    # Collect unique parent IDs, keeping the best-scored child per parent
+    best_child_per_parent: dict[str, SearchResult] = {}
+    no_parent: list[SearchResult] = []
+
+    for r in results:
+        pid = r.metadata.parent_id
+        if not pid:
+            no_parent.append(r)
+            continue
+        if pid not in best_child_per_parent or r.score > best_child_per_parent[pid].score:
+            best_child_per_parent[pid] = r
+
+    if not best_child_per_parent:
+        return results
+
+    # Batch-fetch parent points from Qdrant
+    parent_ids = list(best_child_per_parent.keys())
+    try:
+        parent_points = await client.retrieve(
+            collection_name=collection_name,
+            ids=parent_ids,
+            with_payload=True,
+        )
+    except Exception:
+        logger.warning("Failed to fetch parent chunks, returning child results")
+        return results
+
+    # Build parent_id → parent_text map
+    parent_text_map: dict[str, str] = {}
+    for point in parent_points:
+        payload = point.payload or {}
+        parent_text_map[str(point.id)] = payload.get("text", "")
+
+    # Build expanded results: parent text replaces child text, preserve child score/order
+    expanded: list[SearchResult] = []
+    seen_parents: set[str] = set()
+
+    for r in results:
+        pid = r.metadata.parent_id
+        if not pid:
+            expanded.append(r)
+            continue
+        # Skip duplicate parents (keep only the highest-scored child's entry)
+        if pid in seen_parents:
+            continue
+        if best_child_per_parent.get(pid) is not r:
+            continue
+        seen_parents.add(pid)
+        parent_text = parent_text_map.get(pid, r.text)
+        expanded.append(SearchResult(
+            chunk_id=r.chunk_id,
+            text=parent_text,
+            score=r.score,
+            metadata=ChunkMetadata(
+                document_id=r.metadata.document_id,
+                source_file=r.metadata.source_file,
+                company_name=r.metadata.company_name,
+                page_number=r.metadata.page_number,
+                chunk_type="parent",
+                parent_id=pid,
+                content_type=r.metadata.content_type,
+            ),
+        ))
+
+    return expanded

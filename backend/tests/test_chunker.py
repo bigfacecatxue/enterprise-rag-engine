@@ -192,3 +192,35 @@ def test_text_only_content_type():
     chunks = create_chunks(texts, document_id="doc1", source_file="test.pdf")
     for chunk in chunks:
         assert chunk.metadata.content_type == "text"
+
+
+def test_table_block_includes_heading_context():
+    """Table blocks should include preceding heading for embedding context."""
+    text = "## Consolidated Statement of Cash Flows\n\n| Item | Amount |\n|---|---|\n| Capex | 1234 |"
+    blocks = _segment_blocks(text)
+    table_blocks = [(c, t) for c, t in blocks if t == "table"]
+    assert len(table_blocks) >= 1
+    assert "Cash Flow" in table_blocks[0][0]
+    assert "| Capex | 1234 |" in table_blocks[0][0]
+
+
+def test_table_block_with_multiline_context():
+    """Table should get last few lines of preceding text as context."""
+    text = (
+        "This is the first paragraph.\n\n"
+        "Revenue by Segment\n"
+        "(in millions)\n\n"
+        "| Segment | 2022 | 2021 |\n|---|---|---|\n| North America | 500 | 450 |"
+    )
+    blocks = _segment_blocks(text)
+    table_blocks = [(c, t) for c, t in blocks if t == "table"]
+    assert "Revenue by Segment" in table_blocks[0][0]
+    assert "(in millions)" in table_blocks[0][0]
+
+
+def test_table_block_without_preceding_text():
+    """Table at start of text should work without context."""
+    text = "| A | B |\n|---|---|\n| 1 | 2 |"
+    blocks = _segment_blocks(text)
+    assert len(blocks) == 1
+    assert blocks[0][1] == "table"

@@ -58,29 +58,50 @@ def _is_table_line(line: str) -> bool:
 
 
 def _segment_blocks(text: str) -> list[tuple[str, str]]:
-    """Split text into (content, type) blocks where type is 'text' or 'table'."""
+    """Split text into (content, type) blocks where type is 'text' or 'table'.
+
+    Table blocks are enriched with preceding heading/text context so that
+    table chunks carry enough semantic information for embedding.
+    """
     lines = text.split("\n")
-    blocks: list[tuple[str, str]] = []
+    raw_blocks: list[tuple[str, str]] = []
     current_lines: list[str] = []
-    current_type: str = "text"
+    current_type: str | None = None
 
     for line in lines:
         line_type = "table" if _is_table_line(line) else "text"
 
+        if current_type is None:
+            current_type = line_type
+
         if line_type != current_type and current_lines:
             block_text = "\n".join(current_lines).strip()
             if block_text:
-                blocks.append((block_text, current_type))
+                raw_blocks.append((block_text, current_type))
             current_lines = []
             current_type = line_type
 
         current_lines.append(line)
 
-    if current_lines:
+    if current_lines and current_type is not None:
         block_text = "\n".join(current_lines).strip()
         if block_text:
-            blocks.append((block_text, current_type))
+            raw_blocks.append((block_text, current_type))
 
+    # Enrich table blocks with preceding text context (headings, labels)
+    blocks: list[tuple[str, str]] = []
+    last_text_context = ""
+    for content, block_type in raw_blocks:
+        if block_type == "text":
+            # Keep trailing lines as context for the next table block
+            context_lines = content.strip().split("\n")
+            last_text_context = "\n".join(context_lines[-3:])
+            blocks.append((content, "text"))
+        else:
+            if last_text_context:
+                blocks.append((last_text_context + "\n\n" + content, "table"))
+            else:
+                blocks.append((content, "table"))
     return blocks
 
 

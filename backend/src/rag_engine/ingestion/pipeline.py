@@ -9,7 +9,7 @@ from qdrant_client import AsyncQdrantClient, models
 from rag_engine.config import settings
 from rag_engine.ingestion.cache import load_cached_texts, save_cached_texts
 from rag_engine.ingestion.chunker import create_chunks
-from rag_engine.ingestion.embedder import Embedder
+from rag_engine.ingestion.embedder import Embedder, strip_markdown_for_embedding
 from rag_engine.ingestion.parser import generate_document_id, parse_pdf
 from rag_engine.models.schemas import Chunk
 
@@ -103,7 +103,7 @@ async def ingest_pdf(
     total_upserted = 0
     for start in range(0, len(chunks), batch_size):
         batch = chunks[start : start + batch_size]
-        batch_texts = [c.text for c in batch]
+        batch_texts = [strip_markdown_for_embedding(c.text) for c in batch]
         logger.info(
             "Embedding batch %d-%d of %d...",
             start, start + len(batch), len(chunks),

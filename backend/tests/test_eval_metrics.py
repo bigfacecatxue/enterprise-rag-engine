@@ -8,6 +8,7 @@ from rag_engine.eval.metrics import (
     _cosine_similarity,
     _parse_float,
     _parse_json_list,
+    _strip_markdown,
     evidence_found,
 )
 
@@ -71,6 +72,35 @@ def test_cosine_similarity_zero_vector():
     assert _cosine_similarity([0, 0], [1, 1]) == 0.0
 
 
+# --- _strip_markdown tests ---
+
+
+def test_strip_markdown_table():
+    md = "| Revenue | 2022 | 2021 |\n|---|---|---|\n| Total | 100 | 90 |"
+    result = _strip_markdown(md)
+    assert "|" not in result
+    assert "---" not in result
+    assert "Revenue" in result
+    assert "100" in result
+
+
+def test_strip_markdown_bold():
+    assert _strip_markdown("**Revenue** was $1B") == "Revenue was $1B"
+
+
+def test_strip_markdown_html_tags():
+    assert _strip_markdown("line1<br>line2") == "line1 line2"
+
+
+def test_strip_markdown_headings():
+    assert _strip_markdown("# Section Title\nContent") == "Section Title Content"
+
+
+def test_strip_markdown_plain_text_unchanged():
+    text = "Revenue was $1 billion in fiscal year 2024."
+    assert _strip_markdown(text) == text
+
+
 # --- evidence_found tests ---
 
 
@@ -124,6 +154,23 @@ def test_evidence_found_fuzzy_partial():
     found, score = evidence_found(parsed, evidence)
     assert found is True
     assert score >= 0.7
+
+
+def test_evidence_found_markdown_table_vs_plain_evidence():
+    """Markdown table in parsed text should match plain-text evidence."""
+    parsed = "| Revenue | $1,234 |\n|---|---|\n| Cost | $567 |"
+    evidence = "Revenue $1,234"
+    found, score = evidence_found(parsed, evidence)
+    assert found is True
+    assert score >= 0.7
+
+
+def test_evidence_found_bold_markdown():
+    """Bold markdown formatting should not prevent matching."""
+    parsed = "**Total Revenue** was **$1B** in FY2024."
+    evidence = "Total Revenue was $1B in FY2024"
+    found, score = evidence_found(parsed, evidence)
+    assert found is True
 
 
 def test_evidence_found_scattered_fragments_rejected():

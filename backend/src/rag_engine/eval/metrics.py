@@ -17,6 +17,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _strip_markdown(text: str) -> str:
+    """Remove markdown formatting to get plain text for matching."""
+    # Remove HTML tags (<br>, <b>, etc.)
+    text = re.sub(r"<[^>]+>", " ", text)
+    # Remove bold/italic markers
+    text = re.sub(r"\*{1,3}", "", text)
+    # Remove markdown table separator rows (|---|---|)
+    text = re.sub(r"\|[-:\s]+\|[-:\s|]+", " ", text)
+    # Replace pipe characters (table cell separators) with spaces
+    text = text.replace("|", " ")
+    # Remove markdown heading markers
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    # Collapse whitespace
+    return " ".join(text.split())
+
+
 def evidence_found(parsed_text: str, evidence_text: str) -> tuple[bool, float]:
     """Check if key content from evidence_text is present in parsed_text.
 
@@ -31,8 +47,8 @@ def evidence_found(parsed_text: str, evidence_text: str) -> tuple[bool, float]:
     if not evidence_text or not parsed_text:
         return False, 0.0
 
-    norm_parsed = " ".join(parsed_text.lower().split())
-    norm_evidence = " ".join(evidence_text.lower().split())
+    norm_parsed = " ".join(_strip_markdown(parsed_text).lower().split())
+    norm_evidence = " ".join(_strip_markdown(evidence_text).lower().split())
 
     # Fast path: exact containment
     if norm_evidence in norm_parsed:
@@ -80,8 +96,8 @@ def _extract_content_words(words: list[str]) -> list[str]:
     """
     content: list[str] = []
     for w in words:
-        # Strip common punctuation for classification, but keep original for matching
-        clean = w.strip(".,;:!?()[]\"'")
+        # Strip common punctuation + markdown artifacts for classification
+        clean = w.strip(".,;:!?()[]\"'|*#-")
         if not clean:
             continue
         # Always keep tokens containing digits (financial numbers)

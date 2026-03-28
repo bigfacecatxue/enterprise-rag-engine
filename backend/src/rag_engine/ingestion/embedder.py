@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from rag_engine.config import settings
+
+
+def strip_markdown_for_embedding(text: str) -> str:
+    """Convert markdown to plain text for embedding models.
+
+    Removes markdown syntax (tables, bold, headings, HTML tags) while
+    preserving the actual content. Table cells become space-separated values.
+    """
+    # Remove HTML tags (<br>, <b>, etc.)
+    text = re.sub(r"<[^>]+>", " ", text)
+    # Remove bold/italic
+    text = re.sub(r"\*{1,3}", "", text)
+    # Remove table separator rows
+    text = re.sub(r"\|[-:\s]+\|[-:\s|]+", " ", text)
+    # Replace pipes with spaces (table cells become space-separated)
+    text = text.replace("|", " ")
+    # Remove heading markers
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    # Collapse whitespace
+    return " ".join(text.split())
 
 
 class Embedder:
