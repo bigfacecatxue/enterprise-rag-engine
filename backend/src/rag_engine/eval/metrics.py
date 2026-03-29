@@ -18,8 +18,16 @@ logger = logging.getLogger(__name__)
 
 
 def _strip_markdown(text: str) -> str:
-    """Remove markdown formatting to get plain text for matching."""
-    # Remove HTML tags (<br>, <b>, etc.)
+    """Remove markdown formatting to get plain text for matching.
+
+    Tables are linearized first (cleans <br> and bold within cells),
+    then remaining markdown syntax is stripped.
+    """
+    from rag_engine.utils.table import linearize_tables_in_text
+
+    # Linearize tables first (cleans <br> and bold within cells)
+    text = linearize_tables_in_text(text)
+    # Remove remaining HTML tags (<br>, <b>, etc.)
     text = re.sub(r"<[^>]+>", " ", text)
     # Remove bold/italic markers
     text = re.sub(r"\*{1,3}", "", text)
@@ -62,7 +70,10 @@ def evidence_found(parsed_text: str, evidence_text: str) -> tuple[bool, float]:
         return True, 1.0
 
     # Build a word set from the parsed text for O(1) lookups
-    parsed_word_set = set(norm_parsed.split())
+    # Strip punctuation from parsed words so "revenue," matches "revenue"
+    parsed_word_set = set(norm_parsed.split()) | {
+        w.strip(".,;:!?()[]\"'|*#-") for w in norm_parsed.split()
+    }
 
     # Count how many content words appear in parsed text
     found_count = sum(1 for w in content_words if w in parsed_word_set)

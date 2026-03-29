@@ -101,6 +101,21 @@ def test_strip_markdown_plain_text_unchanged():
     assert _strip_markdown(text) == text
 
 
+def test_strip_markdown_linearizes_table():
+    md = "| Item | Amount |\n|---|---|\n| Revenue | $100M |"
+    result = _strip_markdown(md)
+    assert "Item: Revenue" in result
+    assert "Amount: $100M" in result
+    assert "|" not in result
+
+
+def test_strip_markdown_cleans_br_in_table():
+    md = "|**Net**<br>**Sales**|**$**<br>**1,560**|\n|---|---|\n| Total | $2B |"
+    result = _strip_markdown(md)
+    assert "<br>" not in result
+    assert "**" not in result
+
+
 # --- evidence_found tests ---
 
 
@@ -158,7 +173,7 @@ def test_evidence_found_fuzzy_partial():
 
 def test_evidence_found_markdown_table_vs_plain_evidence():
     """Markdown table in parsed text should match plain-text evidence."""
-    parsed = "| Revenue | $1,234 |\n|---|---|\n| Cost | $567 |"
+    parsed = "| | 2022 | 2021 |\n|---|---|---|\n| Revenue | $1,234 | $1,100 |\n| Cost | $567 | $500 |"
     evidence = "Revenue $1,234"
     found, score = evidence_found(parsed, evidence)
     assert found is True

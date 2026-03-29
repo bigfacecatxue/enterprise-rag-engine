@@ -12,16 +12,20 @@ from rag_engine.config import settings
 def strip_markdown_for_embedding(text: str) -> str:
     """Convert markdown to plain text for embedding models.
 
-    Removes markdown syntax (tables, bold, headings, HTML tags) while
-    preserving the actual content. Table cells become space-separated values.
+    Tables are linearized to natural language (e.g., "Revenue: $100M, Year: 2022")
+    for better semantic similarity. Remaining markdown syntax is stripped.
     """
-    # Remove HTML tags (<br>, <b>, etc.)
+    from rag_engine.utils.table import linearize_tables_in_text
+
+    # Linearize tables first (cleans <br> and bold within cells)
+    text = linearize_tables_in_text(text)
+    # Remove remaining HTML tags
     text = re.sub(r"<[^>]+>", " ", text)
     # Remove bold/italic
     text = re.sub(r"\*{1,3}", "", text)
-    # Remove table separator rows
+    # Remove any remaining table separator rows
     text = re.sub(r"\|[-:\s]+\|[-:\s|]+", " ", text)
-    # Replace pipes with spaces (table cells become space-separated)
+    # Replace any remaining pipes with spaces
     text = text.replace("|", " ")
     # Remove heading markers
     text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)

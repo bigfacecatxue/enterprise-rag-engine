@@ -15,7 +15,7 @@ from rag_engine.models.schemas import Chunk
 
 logger = logging.getLogger(__name__)
 
-DENSE_DIM = 384  # BAAI/bge-small-en-v1.5
+DENSE_DIM = 1024  # BAAI/bge-large-en-v1.5
 
 
 async def ensure_collection(
@@ -24,7 +24,7 @@ async def ensure_collection(
 ) -> None:
     """Create the Qdrant collection if it doesn't exist.
 
-    Uses named vectors: 'dense' (384-dim) + 'sparse' (BM25).
+    Uses named vectors: 'dense' (1024-dim) + 'sparse' (BM25).
     """
     collections = await client.get_collections()
     existing = [c.name for c in collections.collections]
