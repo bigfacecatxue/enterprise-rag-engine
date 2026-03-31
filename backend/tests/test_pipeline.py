@@ -43,6 +43,7 @@ async def test_ingest_pdf_full_pipeline(mock_gen_id, mock_chunk, mock_parse, moc
     mock_settings.parent_chunk_size = 8000
     mock_settings.chunk_size = 2000
     mock_settings.chunk_overlap = 200
+    mock_settings.contextual_embedding_enabled = False
     mock_gen_id.return_value = "doc123"
     mock_parse.return_value = ["Some text content."]
 
@@ -87,6 +88,7 @@ async def test_ingest_pdf_empty_chunks(mock_gen_id, mock_chunk, mock_parse, mock
     """Pipeline should handle empty chunk result gracefully."""
     mock_settings.parse_cache_enabled = False
     mock_settings.collection_name = "documents"
+    mock_settings.contextual_embedding_enabled = False
     mock_gen_id.return_value = "doc123"
     mock_parse.return_value = []
     mock_chunk.return_value = []

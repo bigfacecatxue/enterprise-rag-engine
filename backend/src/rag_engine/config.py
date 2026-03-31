@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     parse_cache_dir: str = ".parse_cache"
     parse_cache_enabled: bool = True
 
+    # Contextual embeddings
+    contextual_embedding_enabled: bool = True
+    contextual_model: str = "claude-sonnet-4-6"
+    contextual_max_tokens: int = 200
+    contextual_threads: int = 5
+    context_cache_dir: str = ".context_cache"
+
     # Retrieval
     collection_name: str = "documents"
     retrieval_top_k: int = 50

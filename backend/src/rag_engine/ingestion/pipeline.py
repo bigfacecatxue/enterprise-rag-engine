@@ -54,6 +54,7 @@ async def ingest_pdf(
     collection_name: str = "",
     embedder: Embedder | None = None,
     force_reparse: bool = False,
+    anthropic_client: object | None = None,
 ) -> tuple[str, int]:
     """Orchestrate PDF ingestion: parse → chunk → embed → upsert.
 
@@ -94,6 +95,15 @@ async def ingest_pdf(
 
     if not chunks:
         return document_id, 0
+
+    # Contextualize child chunks with document-level context
+    if settings.contextual_embedding_enabled:
+        from rag_engine.ingestion.contextualizer import contextualize_chunks
+
+        full_text = "\n\n".join(texts)
+        chunks = contextualize_chunks(
+            chunks, full_text, client=anthropic_client,
+        )
 
     # Embed and upsert in batches to avoid OOM on large documents
     if embedder is None:

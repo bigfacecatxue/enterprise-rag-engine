@@ -41,5 +41,8 @@ backend/eval/results/
 # Parse cache
 .parse_cache/
 
+# Context cache (contextual embeddings)
+.context_cache/
+
 # Docker
 docker-compose.override.yml

@@ -95,6 +95,17 @@ async def main() -> None:
     # Share one embedder across all documents to avoid reloading models
     embedder = Embedder()
 
+    # Create Anthropic client for contextual embeddings (reused across documents)
+    anthropic_client = None
+    if settings.contextual_embedding_enabled and settings.anthropic_api_key:
+        try:
+            from anthropic import Anthropic
+
+            anthropic_client = Anthropic(api_key=settings.anthropic_api_key)
+            logger.info("Contextual embeddings enabled (model=%s)", settings.contextual_model)
+        except ImportError:
+            logger.warning("anthropic package not installed, skipping contextual embeddings")
+
     total_chunks = 0
     failed: list[str] = []
     start_time = time.time()
@@ -113,6 +124,7 @@ async def main() -> None:
                 company_name=company,
                 embedder=embedder,
                 force_reparse=args.force_reparse,
+                anthropic_client=anthropic_client,
             )
             total_chunks += n_chunks
             logger.info(
