@@ -30,6 +30,14 @@ def client(mock_qdrant, mock_generator):
 
 
 @pytest.fixture
+def mock_expander():
+    """Mock expander that returns the query unchanged (passthrough)."""
+    expander = MagicMock()
+    expander.expand.side_effect = lambda q: q
+    return expander
+
+
+@pytest.fixture
 def mock_embedder():
     """Mock embedder that returns deterministic vectors."""
     embedder = MagicMock()

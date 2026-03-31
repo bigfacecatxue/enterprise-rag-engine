@@ -18,6 +18,7 @@ from rag_engine.models.schemas import (
     SSEEvent,
     SSESourcesEvent,
 )
+from rag_engine.retrieval.expander import QueryExpander
 from rag_engine.retrieval.reranker import Reranker
 from rag_engine.retrieval.search import expand_to_parents, hybrid_search
 
@@ -32,8 +33,9 @@ async def retrieve(
     embedder: Embedder | None = None,
     reranker: Reranker | None = None,
     generator: AnswerGenerator | None = None,
+    expander: QueryExpander | None = None,
 ) -> QueryResponse:
-    """Orchestrate retrieval: embed query → hybrid search → rerank → generate answer."""
+    """Orchestrate retrieval: expand → embed → hybrid search → rerank → generate."""
     collection = collection_name or settings.collection_name
     k = top_k or settings.retrieval_top_k
     n = top_n or settings.rerank_top_n
@@ -44,10 +46,15 @@ async def retrieve(
         reranker = Reranker()
     if generator is None:
         generator = AnswerGenerator()
+    if expander is None:
+        expander = QueryExpander()
 
-    # Embed query
-    dense_vector = embedder.embed_query(query)
-    sparse_vector = embedder.embed_query_sparse(query)
+    # Expand query for embedding (keeps original for reranking/generation)
+    expanded_query = expander.expand(query)
+
+    # Embed expanded query
+    dense_vector = embedder.embed_query(expanded_query)
+    sparse_vector = embedder.embed_query_sparse(expanded_query)
 
     # Hybrid search
     results: list[SearchResult] = await hybrid_search(
@@ -59,13 +66,13 @@ async def retrieve(
         company_name=company_name,
     )
 
-    # Rerank
+    # Rerank with original query (cross-encoder handles semantic matching)
     reranked = reranker.rerank(query=query, results=results, top_n=n)
 
     # Expand child chunks to parent text for richer context
     reranked = await expand_to_parents(client, collection, reranked)
 
-    # Generate answer (falls back to top chunk text if no API key)
+    # Generate answer with original query
     answer = await generator.generate(query=query, sources=reranked)
 
     return QueryResponse(answer=answer, sources=reranked)
@@ -81,8 +88,9 @@ async def retrieve_stream(
     embedder: Embedder | None = None,
     reranker: Reranker | None = None,
     generator: AnswerGenerator | None = None,
+    expander: QueryExpander | None = None,
 ) -> AsyncIterator[SSEEvent]:
-    """Streaming retrieval: embed → search → rerank → stream answer as SSE events."""
+    """Streaming retrieval: expand → embed → search → rerank → stream answer."""
     try:
         collection = collection_name or settings.collection_name
         k = top_k or settings.retrieval_top_k
@@ -94,9 +102,14 @@ async def retrieve_stream(
             reranker = Reranker()
         if generator is None:
             generator = AnswerGenerator()
+        if expander is None:
+            expander = QueryExpander()
 
-        dense_vector = embedder.embed_query(query)
-        sparse_vector = embedder.embed_query_sparse(query)
+        # Expand query for embedding (keeps original for reranking/generation)
+        expanded_query = expander.expand(query)
+
+        dense_vector = embedder.embed_query(expanded_query)
+        sparse_vector = embedder.embed_query_sparse(expanded_query)
 
         results: list[SearchResult] = await hybrid_search(
             client=client,

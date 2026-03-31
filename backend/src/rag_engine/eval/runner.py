@@ -164,6 +164,7 @@ async def run_retrieval_stage(
     from qdrant_client import AsyncQdrantClient
 
     from rag_engine.ingestion.embedder import Embedder
+    from rag_engine.retrieval.expander import QueryExpander
     from rag_engine.retrieval.reranker import Reranker
 
     # Filter to questions that passed parsing
@@ -177,6 +178,7 @@ async def run_retrieval_stage(
 
     embedder = Embedder()
     reranker = Reranker()
+    expander = QueryExpander()
     client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
 
     results: list[RetrievalResult] = []
@@ -194,7 +196,7 @@ async def run_retrieval_stage(
             for item in batch:
                 try:
                     result = await _retrieve_and_check(
-                        item, client, embedder, reranker
+                        item, client, embedder, reranker, expander
                     )
                     results.append(result)
                 except Exception:
@@ -237,14 +239,20 @@ async def _retrieve_and_check(
     client: object,
     embedder: object,
     reranker: object,
+    expander: object | None = None,
 ) -> RetrievalResult:
     """Retrieve chunks for a question and check evidence overlap."""
     from rag_engine.retrieval.search import expand_to_parents, hybrid_search
 
+    # Expand query for embedding (keeps original for reranking)
+    search_query = item.question
+    if expander is not None:
+        search_query = expander.expand(item.question)  # type: ignore[union-attr]
+
     # Retrieve with a larger top_k to compute pass@5/10/20
     # Use hybrid_search + rerank directly (skip LLM generation)
-    dense_vector = embedder.embed_query(item.question)  # type: ignore[union-attr]
-    sparse_vector = embedder.embed_query_sparse(item.question)  # type: ignore[union-attr]
+    dense_vector = embedder.embed_query(search_query)  # type: ignore[union-attr]
+    sparse_vector = embedder.embed_query_sparse(search_query)  # type: ignore[union-attr]
 
     results = await hybrid_search(
         client=client,  # type: ignore[arg-type]

@@ -45,6 +45,9 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
     mock_generator = AsyncMock()
     mock_generator.generate.return_value = "ACME's revenue was $1B for FY2024 [1]."
 
+    mock_expander = MagicMock()
+    mock_expander.expand.side_effect = lambda q: q
+
     client = AsyncMock()
 
     response = await retrieve(
@@ -53,6 +56,7 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
         embedder=mock_embedder,
         reranker=mock_reranker,
         generator=mock_generator,
+        expander=mock_expander,
     )
 
     assert response.answer == "ACME's revenue was $1B for FY2024 [1]."
@@ -77,6 +81,9 @@ async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expan
     mock_generator = AsyncMock()
     mock_generator.generate.return_value = "No results found."
 
+    mock_expander = MagicMock()
+    mock_expander.expand.side_effect = lambda q: q
+
     client = AsyncMock()
 
     response = await retrieve(
@@ -85,6 +92,7 @@ async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expan
         embedder=mock_embedder,
         reranker=mock_reranker,
         generator=mock_generator,
+        expander=mock_expander,
     )
 
     assert response.answer == "No results found."

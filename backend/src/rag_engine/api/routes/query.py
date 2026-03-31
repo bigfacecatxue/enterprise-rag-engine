@@ -18,6 +18,7 @@ async def query(request: Request, body: QueryRequest) -> QueryResponse:
     embedder = getattr(request.app.state, "embedder", None)
     reranker = getattr(request.app.state, "reranker", None)
     generator = getattr(request.app.state, "generator", None)
+    expander = getattr(request.app.state, "expander", None)
 
     return await retrieve(
         client=client,
@@ -28,6 +29,7 @@ async def query(request: Request, body: QueryRequest) -> QueryResponse:
         embedder=embedder,
         reranker=reranker,
         generator=generator,
+        expander=expander,
     )
 
 
@@ -38,6 +40,7 @@ async def query_stream(request: Request, body: QueryRequest) -> StreamingRespons
     embedder = getattr(request.app.state, "embedder", None)
     reranker = getattr(request.app.state, "reranker", None)
     generator = getattr(request.app.state, "generator", None)
+    expander = getattr(request.app.state, "expander", None)
 
     async def event_generator() -> AsyncIterator[str]:
         async for event in retrieve_stream(
@@ -49,6 +52,7 @@ async def query_stream(request: Request, body: QueryRequest) -> StreamingRespons
             embedder=embedder,
             reranker=reranker,
             generator=generator,
+            expander=expander,
         ):
             yield f"data: {event.model_dump_json()}\n\n"
 

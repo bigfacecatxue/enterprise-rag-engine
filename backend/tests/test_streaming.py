@@ -94,6 +94,9 @@ async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_search)
 
     mock_generator.generate_stream = _fake_stream
 
+    mock_expander = MagicMock()
+    mock_expander.expand.side_effect = lambda q: q
+
     client = AsyncMock()
 
     events = []
@@ -103,6 +106,7 @@ async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_search)
         embedder=mock_embedder,
         reranker=mock_reranker,
         generator=mock_generator,
+        expander=mock_expander,
     ):
         events.append(event)
 
@@ -125,6 +129,9 @@ async def test_retrieve_stream_error_yields_error_event(mock_search):
     mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
+    mock_expander = MagicMock()
+    mock_expander.expand.side_effect = lambda q: q
+
     client = AsyncMock()
 
     events = []
@@ -132,6 +139,7 @@ async def test_retrieve_stream_error_yields_error_event(mock_search):
         client=client,
         query="Q?",
         embedder=mock_embedder,
+        expander=mock_expander,
     ):
         events.append(event)
 
