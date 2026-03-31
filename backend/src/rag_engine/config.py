@@ -34,12 +34,12 @@ class Settings(BaseSettings):
 
     # LLM (answer generation)
     anthropic_api_key: str = ""
-    llm_model: str = "claude-sonnet-4-20250514"
+    llm_model: str = "claude-sonnet-4-6"
     llm_max_tokens: int = 1024
     llm_temperature: float = 0.0
 
     # Evaluation
-    eval_model: str = "claude-sonnet-4-20250514"
+    eval_model: str = "claude-sonnet-4-6"
     eval_data_path: str = "eval/data"
     eval_results_dir: str = "eval/results"
     eval_concurrency: int = 5

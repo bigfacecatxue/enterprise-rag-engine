@@ -96,33 +96,46 @@ def _generate_context(
     chunk_content: str,
     model: str = "",
     max_tokens: int = 0,
+    retries: int = 2,
 ) -> str:
-    """Call Claude to generate context for a single chunk."""
+    """Call Claude to generate context for a single chunk.
+
+    Retries transient failures with exponential backoff.
+    """
+    import time
+
     model = model or settings.contextual_model
     max_tokens = max_tokens or settings.contextual_max_tokens
 
-    response = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        temperature=0.0,
-        messages=[
-            {
-                "role": "user",
-                "content": [
+    for attempt in range(retries + 1):
+        try:
+            response = client.messages.create(
+                model=model,
+                max_tokens=max_tokens,
+                temperature=0.0,
+                messages=[
                     {
-                        "type": "text",
-                        "text": DOCUMENT_CONTEXT_PROMPT.format(doc_content=doc_content),
-                        "cache_control": {"type": "ephemeral"},
-                    },
-                    {
-                        "type": "text",
-                        "text": CHUNK_CONTEXT_PROMPT.format(chunk_content=chunk_content),
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": DOCUMENT_CONTEXT_PROMPT.format(doc_content=doc_content),
+                                "cache_control": {"type": "ephemeral"},
+                            },
+                            {
+                                "type": "text",
+                                "text": CHUNK_CONTEXT_PROMPT.format(chunk_content=chunk_content),
+                            },
+                        ],
                     },
                 ],
-            },
-        ],
-    )
-    return response.content[0].text
+            )
+            return response.content[0].text
+        except Exception:
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+                continue
+            raise
 
 
 def contextualize_chunks(

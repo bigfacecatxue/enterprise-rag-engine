@@ -21,6 +21,7 @@ ingestion = [
     "pymupdf4llm>=0.0.17",
     "fastembed>=0.4",
     "langchain-text-splitters>=0.3",
+    "anthropic>=0.43",
 ]
 retrieval = [
     "fastembed>=0.4",
