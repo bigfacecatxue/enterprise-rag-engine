@@ -97,10 +97,11 @@ def _generate_context(
     model: str = "",
     max_tokens: int = 0,
     retries: int = 2,
-) -> str:
+) -> tuple[str, dict[str, int]]:
     """Call Claude to generate context for a single chunk.
 
     Retries transient failures with exponential backoff.
+    Returns (context_text, token_usage_dict).
     """
     import time
 
@@ -130,7 +131,14 @@ def _generate_context(
                     },
                 ],
             )
-            return response.content[0].text
+            usage = response.usage
+            token_usage = {
+                "input": usage.input_tokens,
+                "output": usage.output_tokens,
+                "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0,
+                "cache_creation": getattr(usage, "cache_creation_input_tokens", 0) or 0,
+            }
+            return response.content[0].text, token_usage
         except Exception:
             if attempt < retries:
                 time.sleep(2 ** attempt)
@@ -208,9 +216,12 @@ def contextualize_chunks(
 
         def _process(idx: int, h: str, chunk_text: str) -> tuple[str, str]:
             try:
-                context = _generate_context(
+                context, usage = _generate_context(
                     client, full_text, chunk_text, model=model, max_tokens=max_tokens
                 )
+                with lock:
+                    for k in token_counts:
+                        token_counts[k] += usage.get(k, 0)
                 return h, context
             except Exception:
                 logger.warning("Failed to generate context for chunk %d, keeping original", idx)
@@ -225,6 +236,24 @@ def contextualize_chunks(
                 h, context = future.result()
                 if context:
                     cached_contexts[h] = context
+
+        # Log token usage summary for cost monitoring
+        logger.info(
+            "Token usage for %s: input=%d, output=%d, cache_read=%d, cache_creation=%d",
+            document_id,
+            token_counts["input"],
+            token_counts["output"],
+            token_counts["cache_read"],
+            token_counts["cache_creation"],
+        )
+        if token_counts["cache_read"] == 0 and len(to_generate) > 1:
+            logger.warning(
+                "⚠ No cache reads detected for %s (%d chunks). "
+                "Prompt caching may not be activating — the document prefix may be "
+                "under the 2048-token minimum required by the model.",
+                document_id,
+                len(to_generate),
+            )
 
         # Save updated cache
         save_context_cache(cache_dir, document_id, cached_contexts, model)

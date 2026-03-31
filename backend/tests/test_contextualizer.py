@@ -31,6 +31,10 @@ def _mock_client(response_text: str = "Generated context.") -> MagicMock:
     client = MagicMock()
     mock_resp = MagicMock()
     mock_resp.content = [MagicMock(text=response_text)]
+    mock_resp.usage = MagicMock(
+        input_tokens=100, output_tokens=20,
+        cache_read_input_tokens=80, cache_creation_input_tokens=0,
+    )
     client.messages.create.return_value = mock_resp
     return client
 
