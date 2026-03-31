@@ -57,7 +57,7 @@ def test_embed_texts_returns_list_of_lists(mock_embedder):
     result = mock_embedder.embed_texts(["hello"])
     assert isinstance(result, list)
     assert isinstance(result[0], list)
-    assert len(result[0]) == 1024
+    assert len(result[0]) == 384
 
 
 def test_embed_sparse_returns_indices_and_values(mock_embedder):
@@ -72,7 +72,7 @@ def test_embed_query_returns_flat_list(mock_embedder):
     """embed_query should return a single flat list of floats."""
     result = mock_embedder.embed_query("hello")
     assert isinstance(result, list)
-    assert len(result) == 1024
+    assert len(result) == 384
 
 
 def test_embed_query_sparse_returns_dict(mock_embedder):
@@ -95,7 +95,7 @@ def test_embedder_lazy_loads_dense(mock_settings):
     assert embedder._dense_model is None  # Not loaded yet
 
     mock_instance = MagicMock()
-    mock_instance.embed.return_value = iter([np.array([0.1] * 1024)])
+    mock_instance.embed.return_value = iter([np.array([0.1] * 384)])
 
     with patch("fastembed.TextEmbedding", return_value=mock_instance) as mock_te:
         embedder._load_dense()

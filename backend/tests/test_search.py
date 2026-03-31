@@ -54,7 +54,7 @@ async def test_hybrid_search_returns_results():
     results = await hybrid_search(
         client=client,
         collection_name="test_collection",
-        dense_vector=[0.1] * 1024,
+        dense_vector=[0.1] * 384,
         sparse_vector={"indices": [1, 2], "values": [0.5, 0.3]},
         top_k=10,
     )
@@ -74,7 +74,7 @@ async def test_hybrid_search_with_company_filter():
     await hybrid_search(
         client=client,
         collection_name="test_collection",
-        dense_vector=[0.1] * 1024,
+        dense_vector=[0.1] * 384,
         sparse_vector={"indices": [1], "values": [0.5]},
         company_name="ACME",
     )
@@ -94,7 +94,7 @@ async def test_hybrid_search_empty_results():
     results = await hybrid_search(
         client=client,
         collection_name="test_collection",
-        dense_vector=[0.1] * 1024,
+        dense_vector=[0.1] * 384,
         sparse_vector={"indices": [], "values": []},
     )
 

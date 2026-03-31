@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     log_level: str = "info"
 
     # Embedding models
-    embedding_model: str = "BAAI/bge-large-en-v1.5"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
     sparse_model: str = "Qdrant/bm25"
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
 

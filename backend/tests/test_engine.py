@@ -36,7 +36,7 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
     mock_expand.return_value = reranked
 
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
@@ -68,7 +68,7 @@ async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expan
     mock_expand.return_value = []
 
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()

@@ -79,7 +79,7 @@ async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_search)
     ]
 
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
@@ -122,7 +122,7 @@ async def test_retrieve_stream_error_yields_error_event(mock_search):
     mock_search.side_effect = RuntimeError("Search failed")
 
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     client = AsyncMock()
@@ -149,7 +149,7 @@ def test_stream_route_returns_sse(mock_search, client):
     mock_search.return_value = [_make_result("c1", "Revenue was $1B.")]
 
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
@@ -170,7 +170,7 @@ def test_stream_route_event_format(mock_search, client):
     mock_search.return_value = [_make_result("c1", "Revenue was $1B.")]
 
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()

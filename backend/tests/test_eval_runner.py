@@ -263,7 +263,7 @@ async def test_retrieval_evidence_found_across_chunks():
 
     mock_client = MagicMock()
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [1.0]}
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = mock_results
@@ -296,7 +296,7 @@ async def test_retrieval_passes_company_name_filter():
 
     mock_results = [MagicMock(text="Revenue was $1B")] * 20
     mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [0.1] * 1024
+    mock_embedder.embed_query.return_value = [0.1] * 384
     mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [1.0]}
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = mock_results
