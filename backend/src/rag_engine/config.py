@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     # Query expansion
     query_expansion_enabled: bool = True
-    query_expansion_model: str = "claude-haiku-4-5-20241022"
+    query_expansion_model: str = "claude-haiku-4-5"
     query_expansion_max_tokens: int = 256
 
     # Retrieval
