@@ -296,14 +296,35 @@ async def _retrieve_and_check(
 async def run_generation_stage(
     items: list[FinanceBenchItem],
     retrieval_results: list[RetrievalResult] | None = None,
+    retrieval_cache_path: str | Path = "",
     concurrency: int = 0,
 ) -> tuple[list[EvalResult], StageReport]:
     """Run full RAG pipeline and score with LLM-as-judge metrics.
 
     Only evaluates questions that passed the retrieval stage (if results provided).
+    When retrieval_cache_path is set, reuses cached chunks instead of re-running
+    retrieval (skips embed/search/rerank).
     """
-    # Filter to questions that passed retrieval (pass@10)
-    if retrieval_results is not None:
+    # Load cached retrieval results if provided
+    cached_chunks_by_idx: dict[int, list[str]] = {}
+    if retrieval_cache_path:
+        cache_path = Path(retrieval_cache_path)
+        if cache_path.exists():
+            cached = json.loads(cache_path.read_text())
+            for i, r in enumerate(cached):
+                if r.get("pass_at_10"):
+                    cached_chunks_by_idx[i] = r.get("retrieved_chunks", [])
+            logger.info(
+                "Loaded %d cached retrieval results (pass@10) from %s",
+                len(cached_chunks_by_idx), cache_path,
+            )
+            # Filter items to those that passed retrieval
+            items = [item for i, item in enumerate(items) if i in cached_chunks_by_idx]
+        else:
+            logger.warning("Retrieval cache not found: %s — running full pipeline", cache_path)
+
+    # Filter by retrieval results (cascading mode)
+    if not cached_chunks_by_idx and retrieval_results is not None:
         passed_ids = {r.question_id for r in retrieval_results if r.pass_at_10}
         items = [item for item in items if item.question_id in passed_ids]
 
@@ -315,9 +336,28 @@ async def run_generation_stage(
     semaphore = asyncio.Semaphore(conc)
     evaluator = MetricEvaluator()
 
+    # Build index map for cached chunks lookup
+    all_items_map: dict[int, FinanceBenchItem] = {}
+    if cached_chunks_by_idx:
+        dataset_path = Path(settings.eval_data_path) / "financebench.json"
+        all_dataset = load_dataset(dataset_path)
+        all_items_map = {i: item for i, item in enumerate(all_dataset)}
+
     async def process(item: FinanceBenchItem) -> EvalResult:
         async with semaphore:
-            rag_output = await run_rag_pipeline(item)
+            # Find this item's index to look up cached chunks
+            item_idx = next(
+                (i for i, cached_item in all_items_map.items()
+                 if cached_item.question == item.question),
+                -1,
+            ) if cached_chunks_by_idx else -1
+
+            if item_idx >= 0 and item_idx in cached_chunks_by_idx:
+                rag_output = await run_rag_pipeline_cached(
+                    item, cached_chunks_by_idx[item_idx]
+                )
+            else:
+                rag_output = await run_rag_pipeline(item)
             return evaluate_single(item, rag_output, evaluator)
 
     tasks = [process(item) for item in items]
@@ -393,6 +433,44 @@ async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
         await client.close()
 
 
+async def run_rag_pipeline_cached(
+    item: FinanceBenchItem,
+    cached_chunks: list[str],
+) -> RAGOutput:
+    """Generate an answer using cached retrieval chunks (no embed/search/rerank)."""
+    from rag_engine.llm.generator import AnswerGenerator
+    from rag_engine.models.schemas import ChunkMetadata, SearchResult
+
+    sources = [
+        SearchResult(
+            chunk_id=f"cached_{i}",
+            text=text,
+            score=1.0,
+            metadata=ChunkMetadata(
+                document_id="cached",
+                source_file=item.source_doc,
+                company_name=item.company,
+                chunk_type="parent",
+            ),
+        )
+        for i, text in enumerate(cached_chunks)
+    ]
+
+    generator = AnswerGenerator()
+    start = time.perf_counter()
+    answer = await generator.generate(query=item.question, sources=sources)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+
+    return RAGOutput(
+        question_id=item.question_id,
+        question=item.question,
+        generated_answer=answer,
+        retrieved_contexts=cached_chunks,
+        source_files=[item.source_doc] * len(cached_chunks),
+        retrieval_time_ms=elapsed_ms,
+    )
+
+
 def evaluate_single(
     item: FinanceBenchItem,
     rag_output: RAGOutput,
@@ -427,6 +505,7 @@ async def run_eval(
     stage: str = "all",
     batch_size: int = 5,
     concurrency: int = 0,
+    retrieval_cache: str = "",
 ) -> EvalRunSummary:
     """Run cascading 3-stage evaluation.
 
@@ -516,6 +595,7 @@ async def run_eval(
         eval_results, generation_report = await run_generation_stage(
             items,
             retrieval_results=retrieval_results,
+            retrieval_cache_path=retrieval_cache,
             concurrency=concurrency,
         )
         stage_reports.append(generation_report)
@@ -593,6 +673,10 @@ def main() -> None:
         "--results-dir", type=str, default="",
         help="Directory to save results (default: from config)",
     )
+    parser.add_argument(
+        "--retrieval-cache", type=str, default="",
+        help="Path to cached retrieval results JSON (skips embed/search/rerank)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -614,6 +698,7 @@ def main() -> None:
         stage=args.stage,
         batch_size=args.batch_size,
         concurrency=args.concurrency,
+        retrieval_cache=args.retrieval_cache,
     ))
 
 
