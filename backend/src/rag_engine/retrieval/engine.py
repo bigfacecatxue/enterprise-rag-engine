@@ -20,7 +20,7 @@ from rag_engine.models.schemas import (
 )
 from rag_engine.retrieval.expander import QueryExpander
 from rag_engine.retrieval.reranker import Reranker
-from rag_engine.retrieval.search import expand_to_parents, hybrid_search
+from rag_engine.retrieval.search import expand_to_parents, hybrid_search, merge_search_results
 
 
 async def retrieve(
@@ -49,22 +49,32 @@ async def retrieve(
     if expander is None:
         expander = QueryExpander()
 
-    # Expand query for embedding (keeps original for reranking/generation)
-    expanded_query = expander.expand(query)
-
-    # Embed expanded query
-    dense_vector = embedder.embed_query(expanded_query)
-    sparse_vector = embedder.embed_query_sparse(expanded_query)
-
-    # Hybrid search
+    # Search with original query
+    orig_dense = embedder.embed_query(query)
+    orig_sparse = embedder.embed_query_sparse(query)
     results: list[SearchResult] = await hybrid_search(
         client=client,
         collection_name=collection,
-        dense_vector=dense_vector,
-        sparse_vector=sparse_vector,
+        dense_vector=orig_dense,
+        sparse_vector=orig_sparse,
         top_k=k,
         company_name=company_name,
     )
+
+    # Also search with expanded query and merge candidates
+    expanded_query = expander.expand(query)
+    if expanded_query != query:
+        exp_dense = embedder.embed_query(expanded_query)
+        exp_sparse = embedder.embed_query_sparse(expanded_query)
+        exp_results = await hybrid_search(
+            client=client,
+            collection_name=collection,
+            dense_vector=exp_dense,
+            sparse_vector=exp_sparse,
+            top_k=k,
+            company_name=company_name,
+        )
+        results = merge_search_results(results, exp_results)
 
     # Rerank with original query (cross-encoder handles semantic matching)
     reranked = reranker.rerank(query=query, results=results, top_n=n)
@@ -105,20 +115,32 @@ async def retrieve_stream(
         if expander is None:
             expander = QueryExpander()
 
-        # Expand query for embedding (keeps original for reranking/generation)
-        expanded_query = expander.expand(query)
-
-        dense_vector = embedder.embed_query(expanded_query)
-        sparse_vector = embedder.embed_query_sparse(expanded_query)
-
+        # Search with original query
+        orig_dense = embedder.embed_query(query)
+        orig_sparse = embedder.embed_query_sparse(query)
         results: list[SearchResult] = await hybrid_search(
             client=client,
             collection_name=collection,
-            dense_vector=dense_vector,
-            sparse_vector=sparse_vector,
+            dense_vector=orig_dense,
+            sparse_vector=orig_sparse,
             top_k=k,
             company_name=company_name,
         )
+
+        # Also search with expanded query and merge candidates
+        expanded_query = expander.expand(query)
+        if expanded_query != query:
+            exp_dense = embedder.embed_query(expanded_query)
+            exp_sparse = embedder.embed_query_sparse(expanded_query)
+            exp_results = await hybrid_search(
+                client=client,
+                collection_name=collection,
+                dense_vector=exp_dense,
+                sparse_vector=exp_sparse,
+                top_k=k,
+                company_name=company_name,
+            )
+            results = merge_search_results(results, exp_results)
 
         reranked = reranker.rerank(query=query, results=results, top_n=n)
 

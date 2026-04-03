@@ -242,26 +242,36 @@ async def _retrieve_and_check(
     expander: object | None = None,
 ) -> RetrievalResult:
     """Retrieve chunks for a question and check evidence overlap."""
-    from rag_engine.retrieval.search import expand_to_parents, hybrid_search
+    from rag_engine.retrieval.search import expand_to_parents, hybrid_search, merge_search_results
 
-    # Expand query for embedding (keeps original for reranking)
-    search_query = item.question
-    if expander is not None:
-        search_query = expander.expand(item.question)  # type: ignore[union-attr]
-
-    # Retrieve with a larger top_k to compute pass@5/10/20
-    # Use hybrid_search + rerank directly (skip LLM generation)
-    dense_vector = embedder.embed_query(search_query)  # type: ignore[union-attr]
-    sparse_vector = embedder.embed_query_sparse(search_query)  # type: ignore[union-attr]
+    # Search with original query
+    orig_dense = embedder.embed_query(item.question)  # type: ignore[union-attr]
+    orig_sparse = embedder.embed_query_sparse(item.question)  # type: ignore[union-attr]
 
     results = await hybrid_search(
         client=client,  # type: ignore[arg-type]
         collection_name=settings.collection_name,
-        dense_vector=dense_vector,
-        sparse_vector=sparse_vector,
+        dense_vector=orig_dense,
+        sparse_vector=orig_sparse,
         top_k=40,
         company_name=item.company,
     )
+
+    # Also search with expanded query and merge candidates
+    if expander is not None:
+        expanded = expander.expand(item.question)  # type: ignore[union-attr]
+        if expanded != item.question:
+            exp_dense = embedder.embed_query(expanded)  # type: ignore[union-attr]
+            exp_sparse = embedder.embed_query_sparse(expanded)  # type: ignore[union-attr]
+            exp_results = await hybrid_search(
+                client=client,  # type: ignore[arg-type]
+                collection_name=settings.collection_name,
+                dense_vector=exp_dense,
+                sparse_vector=exp_sparse,
+                top_k=40,
+                company_name=item.company,
+            )
+            results = merge_search_results(results, exp_results)
 
     reranked = reranker.rerank(query=item.question, results=results, top_n=20)  # type: ignore[union-attr]
 
