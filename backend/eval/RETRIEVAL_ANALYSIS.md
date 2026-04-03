@@ -139,20 +139,58 @@ disclosure sections rather than financial statements.
 
 **Potential fix**: Better section-level metadata + section-aware retrieval.
 
+## Experiment: Dual-Query Merge (2026-04-03)
+
+**Hypothesis**: Searching with both original and expanded queries, merging
+candidates before reranking, would prevent regressions (original results always
+preserved) while keeping expansion benefits.
+
+**Eval run**: `97ad71de6d50`
+
+| Metric | Expansion only | Dual-query merge | Delta |
+|--------|---------------|-----------------|-------|
+| pass@5 | 74.0% | 72.0% | -2.0% |
+| pass@10 | 88.7% | 88.7% | 0.0% |
+| pass@20 | 94.0% | 94.7% | +0.7% |
+
+**Result**: Net zero change at pass@10 — recovered 4 questions but regressed 4
+different ones.
+
+Recovered (the 4 original regressions, as expected):
+- [39] AmEx geographies — simple factual query, original results restored
+- [62] Boeing gross margin — original results restored
+- [95] JPMorgan bankruptcy — bonus recovery (was MISS before, now pass@10)
+- [105] MGM dividends — simple factual query, original results restored
+
+New regressions (4 previously rescued questions lost):
+- [38] AmEx debt securities — expansion-rescued, now lost
+- [40] AmEx operating margin — expansion-rescued, now lost
+- [61] Boeing legal battles — expansion-rescued, now lost
+- [121] PepsiCo legal battles — expansion-rescued, now lost
+
+**Root cause**: The merged candidate pool (~80 results vs ~40) dilutes the
+reranker's effectiveness. Original query results push down expansion-rescued
+chunks, and the reranker cannot reliably distinguish relevant chunks in the
+larger pool.
+
+**Conclusion**: Reverted to expansion-only. The dual-query approach is sound in
+principle but requires a better reranker to handle the larger candidate pool.
+
 ## Recommendations for Further Improvement
 
-Priority order to reach 90%+ pass@10:
+Two areas identified for future work:
 
-1. **Adaptive query expansion** — Skip expansion for simple factual queries to
-   prevent the 4 regressions. Could recover 4 questions → ~91.3% pass@10.
+1. **Improved query expansion format** — Current expansion generates keyword
+   phrases (e.g., "quick ratio current assets current liabilities inventory"),
+   which can add noise to embeddings. A better approach: generate a short
+   contextual sentence similar to how contextual embeddings enrich chunks
+   (e.g., "This question asks about the quick ratio, which is calculated from
+   current assets, current liabilities, and inventory on the balance sheet").
+   This would produce more coherent embeddings.
 
-2. **Increase rerank_top_n** — Increasing from 5 to 10 for eval would directly
-   capture the 8 pass@20 failures → ~94% pass@10 (but this is an eval config
-   change, not a pipeline improvement).
-
-3. **Multi-query decomposition for trend questions** — For queries involving
-   year-over-year comparisons, decompose into per-year sub-queries and merge
-   results. Targets the largest failure category (10/17).
-
-4. **Financial statement chunking** — Improve table chunking to keep consolidated
-   financial statements more intact, ensuring key line items stay together.
+2. **Reranker improvements** — In both expansion-only and dual-query experiments,
+   the cross-encoder reranker (bge-reranker-v2-m3) is the bottleneck. Evidence
+   is present in the candidate pool but ranked too low. Options include:
+   - A financial-domain fine-tuned reranker
+   - A larger reranker model (e.g., bge-reranker-v2-gemma or LLM-based reranker)
+   - Reranking with the expanded query instead of original for better term matching
