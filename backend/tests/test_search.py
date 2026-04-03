@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from rag_engine.models.schemas import ChunkMetadata, SearchResult
-from rag_engine.retrieval.search import expand_to_parents, hybrid_search, merge_search_results
+from rag_engine.retrieval.search import expand_to_parents, hybrid_search
 
 
 def _make_point(point_id, text, score=0.9, company="TestCorp"):
@@ -196,59 +196,3 @@ async def test_expand_to_parents_multiple_parents():
     assert len(expanded) == 2
     assert expanded[0].text == "Parent 1 text."
     assert expanded[1].text == "Parent 2 text."
-
-
-# --- merge_search_results tests ---
-
-
-def test_merge_deduplicates_by_chunk_id():
-    """Duplicate chunk_ids should keep the higher score."""
-    a = [_make_child_result("c1", "text A", score=0.8, parent_id="p1")]
-    b = [_make_child_result("c1", "text B", score=0.9, parent_id="p1")]
-
-    merged = merge_search_results(a, b)
-
-    assert len(merged) == 1
-    assert merged[0].score == 0.9
-    assert merged[0].text == "text B"
-
-
-def test_merge_combines_unique_chunks():
-    """Chunks with different ids should all appear in output."""
-    a = [_make_child_result("c1", "text 1", score=0.9, parent_id="p1")]
-    b = [_make_child_result("c2", "text 2", score=0.8, parent_id="p2")]
-
-    merged = merge_search_results(a, b)
-
-    assert len(merged) == 2
-    assert merged[0].chunk_id == "c1"
-    assert merged[1].chunk_id == "c2"
-
-
-def test_merge_sorted_by_score_descending():
-    """Merged results should be sorted by score descending."""
-    a = [_make_child_result("c1", "low", score=0.5, parent_id="p1")]
-    b = [
-        _make_child_result("c2", "high", score=0.95, parent_id="p2"),
-        _make_child_result("c3", "mid", score=0.7, parent_id="p3"),
-    ]
-
-    merged = merge_search_results(a, b)
-
-    scores = [r.score for r in merged]
-    assert scores == [0.95, 0.7, 0.5]
-
-
-def test_merge_empty_lists():
-    """Merging empty lists should return empty."""
-    assert merge_search_results([], []) == []
-
-
-def test_merge_single_list():
-    """Merging one populated list with empty should return that list."""
-    a = [_make_child_result("c1", "text", score=0.9, parent_id="p1")]
-
-    merged = merge_search_results(a, [])
-
-    assert len(merged) == 1
-    assert merged[0].chunk_id == "c1"

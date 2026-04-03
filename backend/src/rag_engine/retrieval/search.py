@@ -86,22 +86,6 @@ async def hybrid_search(
     return search_results
 
 
-def merge_search_results(
-    *result_lists: list[SearchResult],
-) -> list[SearchResult]:
-    """Merge multiple search result lists, deduplicating by chunk_id.
-
-    When the same chunk appears in multiple lists, the highest score is kept.
-    Returns merged results sorted by score descending.
-    """
-    best: dict[str, SearchResult] = {}
-    for results in result_lists:
-        for r in results:
-            if r.chunk_id not in best or r.score > best[r.chunk_id].score:
-                best[r.chunk_id] = r
-    return sorted(best.values(), key=lambda r: r.score, reverse=True)
-
-
 async def expand_to_parents(
     client: AsyncQdrantClient,
     collection_name: str,
