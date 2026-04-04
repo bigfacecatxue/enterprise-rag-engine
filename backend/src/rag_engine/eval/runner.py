@@ -332,9 +332,12 @@ async def run_generation_stage(
         logger.warning("No questions passed retrieval gate — skipping generation")
         return [], StageReport(stage="generation", gate_passed=False)
 
+    from rag_engine.ingestion.embedder import Embedder
+
     conc = concurrency or settings.eval_concurrency
     semaphore = asyncio.Semaphore(conc)
     evaluator = MetricEvaluator()
+    embedder = Embedder()
 
     # Build index map for cached chunks lookup
     all_items_map: dict[int, FinanceBenchItem] = {}
@@ -358,7 +361,7 @@ async def run_generation_stage(
                 )
             else:
                 rag_output = await run_rag_pipeline(item)
-            return evaluate_single(item, rag_output, evaluator)
+            return evaluate_single(item, rag_output, evaluator, embedder)
 
     tasks = [process(item) for item in items]
     raw_results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -475,6 +478,7 @@ def evaluate_single(
     item: FinanceBenchItem,
     rag_output: RAGOutput,
     evaluator: MetricEvaluator,
+    embedder: object | None = None,
 ) -> EvalResult:
     """Evaluate a single RAG output against ground truth."""
     metrics = evaluator.evaluate(
@@ -482,6 +486,7 @@ def evaluate_single(
         answer=rag_output.generated_answer,
         contexts=rag_output.retrieved_contexts,
         ground_truth=item.answer,
+        embedder=embedder,
     )
 
     return EvalResult(
