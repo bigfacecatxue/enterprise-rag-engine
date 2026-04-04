@@ -167,10 +167,10 @@ async def run_retrieval_stage(
     from rag_engine.retrieval.expander import QueryExpander
     from rag_engine.retrieval.reranker import Reranker
 
-    # Filter to questions that passed parsing
+    # Filter to questions that passed parsing (index-based)
     if parsing_results is not None:
-        passed_ids = {r.question_id for r in parsing_results if r.found}
-        items = [item for item in items if item.question_id in passed_ids]
+        passed_indices = {i for i, r in enumerate(parsing_results) if r.found}
+        items = [item for i, item in enumerate(items) if i in passed_indices]
 
     if not items:
         logger.warning("No questions passed parsing gate — skipping retrieval")
@@ -323,10 +323,10 @@ async def run_generation_stage(
         else:
             logger.warning("Retrieval cache not found: %s — running full pipeline", cache_path)
 
-    # Filter by retrieval results (cascading mode)
+    # Filter by retrieval results (cascading mode, index-based)
     if not cached_chunks_by_idx and retrieval_results is not None:
-        passed_ids = {r.question_id for r in retrieval_results if r.pass_at_10}
-        items = [item for item in items if item.question_id in passed_ids]
+        passed_indices = {i for i, r in enumerate(retrieval_results) if r.pass_at_10}
+        items = [item for i, item in enumerate(items) if i in passed_indices]
 
     if not items:
         logger.warning("No questions passed retrieval gate — skipping generation")
