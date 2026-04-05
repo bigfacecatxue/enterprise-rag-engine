@@ -194,6 +194,11 @@ Two areas identified for future work:
    - A financial-domain fine-tuned reranker
    - A larger reranker model (e.g., bge-reranker-v2-gemma or LLM-based reranker)
    - Reranking with the expanded query instead of original for better term matching
+   - Linearizing table markdown before reranking — currently the embedder
+     linearizes tables to natural language before embedding, but the reranker
+     receives raw markdown (`| col | col |`). The cross-encoder may score
+     markdown tables poorly compared to natural language, contributing to the
+     low context precision (0.57)
 
 3. **Sliding window parent chunks** — The current chunker groups consecutive
    children into fixed parent buckets. If evidence spans two children at a
