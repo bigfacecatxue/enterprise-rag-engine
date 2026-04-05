@@ -194,3 +194,11 @@ Two areas identified for future work:
    - A financial-domain fine-tuned reranker
    - A larger reranker model (e.g., bge-reranker-v2-gemma or LLM-based reranker)
    - Reranking with the expanded query instead of original for better term matching
+
+3. **Sliding window parent chunks** — The current chunker groups consecutive
+   children into fixed parent buckets. If evidence spans two children at a
+   parent boundary (e.g., child_3 in Parent A and child_4 in Parent B), parent
+   expansion only recovers one half. A sliding window approach would create
+   each child's parent as `[child_n-1, child_n, child_n+1]`, ensuring evidence
+   that spans adjacent children is always fully captured after parent expansion.
+   Trade-off: requires re-ingestion of all documents.
