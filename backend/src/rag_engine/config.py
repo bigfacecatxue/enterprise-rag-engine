@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     chunk_size: int = 2000
     chunk_overlap: int = 200
     parent_chunk_size: int = 8000
+    ingestion_batch_size: int = 32
 
     # Parse cache
     parse_cache_dir: str = ".parse_cache"

@@ -207,3 +207,13 @@ Two areas identified for future work:
    each child's parent as `[child_n-1, child_n, child_n+1]`, ensuring evidence
    that spans adjacent children is always fully captured after parent expansion.
    Trade-off: requires re-ingestion of all documents.
+
+4. **Skip embedding for parent chunks** — Currently `pipeline.py` embeds both
+   child and parent chunks, but search filters to `chunk_type=child` only.
+   Parents are fetched by ID via `expand_to_parents()`, never by vector search.
+   This means ~25-33% of embedding compute is wasted on vectors that are never
+   queried (parents are roughly 1/3 to 1/4 the count of children). Fix: split
+   chunks into children (embed + upsert with vectors) and parents (upsert
+   payload-only, no vector). Saves ingestion time and cost proportional to
+   parent/child ratio. Trade-off: requires Qdrant payload-only upsert path
+   and a minor pipeline refactor.

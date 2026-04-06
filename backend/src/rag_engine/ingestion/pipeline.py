@@ -109,7 +109,7 @@ async def ingest_pdf(
     if embedder is None:
         embedder = Embedder()
 
-    batch_size = 32
+    batch_size = settings.ingestion_batch_size
     total_upserted = 0
     for start in range(0, len(chunks), batch_size):
         batch = chunks[start : start + batch_size]
