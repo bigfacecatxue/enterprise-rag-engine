@@ -200,13 +200,27 @@ Two areas identified for future work:
      markdown tables poorly compared to natural language, contributing to the
      low context precision (0.57)
 
-3. **Sliding window parent chunks** — The current chunker groups consecutive
-   children into fixed parent buckets. If evidence spans two children at a
-   parent boundary (e.g., child_3 in Parent A and child_4 in Parent B), parent
-   expansion only recovers one half. A sliding window approach would create
-   each child's parent as `[child_n-1, child_n, child_n+1]`, ensuring evidence
-   that spans adjacent children is always fully captured after parent expansion.
-   Trade-off: requires re-ingestion of all documents.
+3. **Sliding window parent chunks with overlap merging** — The current chunker
+   groups consecutive children into fixed parent buckets. If evidence spans two
+   children at a parent boundary (e.g., child_3 in Parent A and child_4 in
+   Parent B), parent expansion only recovers one half. A sliding window approach
+   would create each child's parent as `[child_n-1, child_n, child_n+1]`,
+   ensuring evidence that spans adjacent children is always fully captured.
+
+   During parent expansion, if two selected children have overlapping parent
+   windows (e.g., child_2's parent = [c1,c2,c3] and child_3's parent =
+   [c2,c3,c4]), merge them into a single contiguous block [c1,c2,c3,c4] to
+   avoid sending duplicate text to the LLM. This merged approach produces
+   equal or less total context than the current fixed-bucket expansion (at most
+   15 unique children from 5 candidates, but merging deduplicates overlaps).
+
+   Implementation: store `child_ids` list and positional `start_index` in
+   parent metadata. During expansion, sort parents by position, merge
+   overlapping ranges, fetch and concatenate the union of children.
+
+   Trade-offs: ~3x more parent chunks stored (one per child instead of one per
+   group), requires re-ingestion of all documents, and each child's parent_id
+   is now unique (1:1 mapping) instead of shared (N:1).
 
 4. **Skip embedding for parent chunks** — Currently `pipeline.py` embeds both
    child and parent chunks, but search filters to `chunk_type=child` only.
