@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
@@ -15,14 +16,16 @@ class Settings(BaseSettings):
     chunk_size: int = 2000
     chunk_overlap: int = 200
     parent_chunk_size: int = 8000
-    ingestion_batch_size: int = 32
+
+    # Ingestion
+    ingestion_batch_size: int = Field(32, gt=0)
 
     # Parse cache
     parse_cache_dir: str = ".parse_cache"
     parse_cache_enabled: bool = True
 
     # Contextual embeddings
-    contextual_embedding_enabled: bool = True
+    contextual_embedding_enabled: bool = False
     contextual_model: str = "claude-sonnet-4-6"
     contextual_max_tokens: int = 200
     contextual_threads: int = 5

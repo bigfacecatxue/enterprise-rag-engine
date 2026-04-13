@@ -36,6 +36,9 @@ eval = [
 ]
 all = ["rag-engine[ingestion,retrieval,llm,eval]"]
 
+[project.scripts]
+rag-engine = "rag_engine.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",
