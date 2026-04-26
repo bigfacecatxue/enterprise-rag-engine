@@ -33,13 +33,15 @@ class QueryExpander:
     def __init__(
         self,
         client: Anthropic | None = None,
-        api_key: str = "",
+        api_key: str | None = None,
         model: str = "",
         max_tokens: int = 0,
         enabled: bool | None = None,
     ) -> None:
         self._client = client
-        self._api_key = api_key or settings.anthropic_api_key
+        # Distinguish "not provided" (None → fall back to settings) from
+        # "explicitly empty" ("" → no key, expansion is skipped).
+        self._api_key = settings.anthropic_api_key if api_key is None else api_key
         self._model = model or settings.query_expansion_model
         self._max_tokens = max_tokens or settings.query_expansion_max_tokens
         self._enabled = enabled if enabled is not None else settings.query_expansion_enabled
