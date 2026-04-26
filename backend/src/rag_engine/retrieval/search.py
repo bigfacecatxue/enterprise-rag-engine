@@ -91,32 +91,34 @@ async def expand_to_parents(
     collection_name: str,
     results: list[SearchResult],
 ) -> list[SearchResult]:
-    """Replace child chunk text with parent chunk text.
+    """Expand reranked children into merged sliding-window parent blocks.
 
-    Looks up each child's parent_id in Qdrant and substitutes the parent text.
-    Deduplicates: if multiple children share a parent, only the highest-scored
-    child is kept (with the parent's text). Children without a parent_id are
-    kept as-is.
+    Each child has a unique parent (1:1) whose payload carries `child_ids`
+    (the ordered window) and `start_index` (window's first child position).
+    Adjacent or overlapping windows are merged into a single contiguous
+    block; the union of children is fetched and concatenated. Output is
+    ranked by the best child score within each merged block.
     """
     if not results:
         return results
 
-    # Collect unique parent IDs, keeping the best-scored child per parent
+    # Keep the best-scored child per parent. With 1:1 sliding-window mapping
+    # parents are unique, but this guards against collection drift.
     best_child_per_parent: dict[str, SearchResult] = {}
     no_parent: list[SearchResult] = []
-
     for r in results:
         pid = r.metadata.parent_id
         if not pid:
             no_parent.append(r)
             continue
-        if pid not in best_child_per_parent or r.score > best_child_per_parent[pid].score:
+        existing = best_child_per_parent.get(pid)
+        if existing is None or r.score > existing.score:
             best_child_per_parent[pid] = r
 
     if not best_child_per_parent:
         return results
 
-    # Batch-fetch parent points from Qdrant
+    # Fetch parents to read their window descriptors.
     parent_ids = list(best_child_per_parent.keys())
     try:
         parent_points = await client.retrieve(
@@ -128,41 +130,92 @@ async def expand_to_parents(
         logger.warning("Failed to fetch parent chunks, returning child results")
         return results
 
-    # Build parent_id → parent_text map
-    parent_text_map: dict[str, str] = {}
+    # Each parent → (doc_id, start, end_exclusive, child_ids, contributing child).
+    # doc_id is required because child indices are per-document, so windows
+    # from different documents must NEVER merge even if their indices overlap.
+    parent_info: list[tuple[str, int, int, list[str], SearchResult]] = []
     for point in parent_points:
         payload = point.payload or {}
-        parent_text_map[str(point.id)] = payload.get("text", "")
+        cids = payload.get("child_ids") or []
+        if not cids:
+            continue
+        doc_id = payload.get("document_id", "")
+        start = int(payload.get("start_index", 0))
+        end = start + len(cids)
+        pid = str(point.id)
+        contributing = best_child_per_parent.get(pid)
+        if contributing is None:
+            continue
+        parent_info.append((doc_id, start, end, list(cids), contributing))
 
-    # Build expanded results: parent text replaces child text, preserve child score/order
+    if not parent_info:
+        return results
+
+    # Sort by (doc_id, start); merge overlapping/adjacent ranges within the
+    # same doc only.
+    parent_info.sort(key=lambda x: (x[0], x[1]))
+    merged: list[tuple[str, int, int, list[str], list[SearchResult]]] = []
+    for doc_id, start, end, cids, contributing in parent_info:
+        if (
+            merged
+            and merged[-1][0] == doc_id
+            and start <= merged[-1][2]
+        ):
+            m_doc, m_start, m_end, m_cids, m_children = merged[-1]
+            new_end = max(m_end, end)
+            extra = cids[m_end - start:] if m_end > start else cids
+            merged[-1] = (
+                m_doc,
+                m_start,
+                new_end,
+                m_cids + extra,
+                m_children + [contributing],
+            )
+        else:
+            merged.append((doc_id, start, end, cids, [contributing]))
+
+    # Fetch text for all unique children referenced by merged blocks.
+    all_child_ids: list[str] = []
+    seen: set[str] = set()
+    for _, _, _, cids, _ in merged:
+        for cid in cids:
+            if cid not in seen:
+                seen.add(cid)
+                all_child_ids.append(cid)
+
+    child_text_map: dict[str, str] = {r.chunk_id: r.text for r in results}
+    missing = [cid for cid in all_child_ids if cid not in child_text_map]
+    if missing:
+        try:
+            child_points = await client.retrieve(
+                collection_name=collection_name,
+                ids=missing,
+                with_payload=True,
+            )
+            for point in child_points:
+                payload = point.payload or {}
+                child_text_map[str(point.id)] = payload.get("text", "")
+        except Exception:
+            logger.warning("Failed to fetch child texts for merged parents")
+
     expanded: list[SearchResult] = []
-    seen_parents: set[str] = set()
-
-    for r in results:
-        pid = r.metadata.parent_id
-        if not pid:
-            expanded.append(r)
-            continue
-        # Skip duplicate parents (keep only the highest-scored child's entry)
-        if pid in seen_parents:
-            continue
-        if best_child_per_parent.get(pid) is not r:
-            continue
-        seen_parents.add(pid)
-        parent_text = parent_text_map.get(pid, r.text)
+    for _, _, _, cids, contributing in merged:
+        merged_text = "\n\n".join(child_text_map.get(cid, "") for cid in cids)
+        best = max(contributing, key=lambda r: r.score)
         expanded.append(SearchResult(
-            chunk_id=r.chunk_id,
-            text=parent_text,
-            score=r.score,
+            chunk_id=best.chunk_id,
+            text=merged_text,
+            score=best.score,
             metadata=ChunkMetadata(
-                document_id=r.metadata.document_id,
-                source_file=r.metadata.source_file,
-                company_name=r.metadata.company_name,
-                page_number=r.metadata.page_number,
+                document_id=best.metadata.document_id,
+                source_file=best.metadata.source_file,
+                company_name=best.metadata.company_name,
+                page_number=best.metadata.page_number,
                 chunk_type="parent",
-                parent_id=pid,
-                content_type=r.metadata.content_type,
+                parent_id=best.metadata.parent_id,
+                content_type=best.metadata.content_type,
             ),
         ))
 
-    return expanded
+    expanded.sort(key=lambda r: r.score, reverse=True)
+    return expanded + no_parent

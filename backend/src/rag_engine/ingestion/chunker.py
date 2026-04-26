@@ -166,15 +166,19 @@ def create_chunks(
     document_id: str,
     source_file: str,
     company_name: str = "",
-    parent_chunk_size: int = 2048,
+    parent_chunk_size: int = 2048,  # accepted for compat; sliding window ignores
     child_chunk_size: int = 512,
     child_chunk_overlap: int = 50,
 ) -> list[Chunk]:
-    """Create table-aware parent-child chunks from parsed markdown pages.
+    """Create table-aware sliding-window parent-child chunks.
 
-    Tables are kept intact or split at row boundaries.
-    Regular text uses RecursiveCharacterTextSplitter.
+    Each child gets a unique parent whose text is the concatenation of
+    [child_{n-1}, child_n, child_{n+1}] (clamped at boundaries). Parents
+    carry `child_ids` and `start_index` so retrieval-time expansion can
+    merge overlapping windows back into a single contiguous block.
     """
+    del parent_chunk_size  # no longer used; window is by child count
+
     if not texts:
         return []
 
@@ -215,36 +219,39 @@ def create_chunks(
             for piece in child_splitter.split_text(block_text):
                 child_pieces.append((piece, "text"))
 
-    # Group child pieces into parents
-    parent_groups: list[list[tuple[str, str]]] = []
-    current_group: list[tuple[str, str]] = []
-    current_size = 0
+    if not child_pieces:
+        return []
 
-    for piece_text, piece_type in child_pieces:
-        piece_len = len(piece_text)
-        if current_size + piece_len > parent_chunk_size and current_group:
-            parent_groups.append(current_group)
-            current_group = []
-            current_size = 0
-        current_group.append((piece_text, piece_type))
-        current_size += piece_len + 2  # +2 for join separator
-    if current_group:
-        parent_groups.append(current_group)
+    # Pre-compute child UUIDs and per-child page numbers (cumulative offset).
+    n_children = len(child_pieces)
+    child_uuids: list[str] = []
+    child_pages: list[int] = []
+    running_offset = 0
+    for n, (piece_text, _piece_type) in enumerate(child_pieces):
+        child_uuids.append(
+            _deterministic_uuid(f"{document_id}_c_{n}_{piece_text[:64]}")
+        )
+        child_pages.append(_page_for_offset(running_offset))
+        running_offset += len(piece_text) + 2  # +2 for join separator
 
-    # Build Chunk objects with parent-child relationships
     chunks: list[Chunk] = []
-    text_offset = 0
 
-    for i, group in enumerate(parent_groups):
-        parent_text = "\n\n".join(t for t, _ in group)
-        parent_types = {ct for _, ct in group}
+    for n in range(n_children):
+        win_start = max(0, n - 1)
+        win_end = min(n_children, n + 2)  # exclusive
+        window = child_pieces[win_start:win_end]
+        window_ids = child_uuids[win_start:win_end]
+
+        parent_text = "\n\n".join(t for t, _ in window)
+        parent_types = {ct for _, ct in window}
         parent_content_type = (
             "table" if parent_types == {"table"}
             else "mixed" if "table" in parent_types
             else "text"
         )
-        parent_uuid = _deterministic_uuid(f"{document_id}_p_{i}_{parent_text[:64]}")
-        page_num = _page_for_offset(text_offset)
+        parent_uuid = _deterministic_uuid(
+            f"{document_id}_p_{n}_{parent_text[:64]}"
+        )
 
         chunks.append(Chunk(
             id=parent_uuid,
@@ -253,31 +260,29 @@ def create_chunks(
                 document_id=document_id,
                 source_file=source_file,
                 company_name=company_name,
-                page_number=page_num,
+                page_number=child_pages[n],
                 chunk_type="parent",
                 parent_id=None,
                 content_type=parent_content_type,
+                child_ids=window_ids,
+                start_index=win_start,
             ),
         ))
 
-        for j, (child_text, child_type) in enumerate(group):
-            child_uuid = _deterministic_uuid(
-                f"{document_id}_c_{i}_{j}_{child_text[:64]}"
-            )
-            chunks.append(Chunk(
-                id=child_uuid,
-                text=child_text,
-                metadata=ChunkMetadata(
-                    document_id=document_id,
-                    source_file=source_file,
-                    company_name=company_name,
-                    page_number=page_num,
-                    chunk_type="child",
-                    parent_id=parent_uuid,
-                    content_type=child_type,
-                ),
-            ))
-
-        text_offset += len(parent_text) + 2
+        child_text, child_type = child_pieces[n]
+        chunks.append(Chunk(
+            id=child_uuids[n],
+            text=child_text,
+            metadata=ChunkMetadata(
+                document_id=document_id,
+                source_file=source_file,
+                company_name=company_name,
+                page_number=child_pages[n],
+                chunk_type="child",
+                parent_id=parent_uuid,
+                content_type=child_type,
+                start_index=n,
+            ),
+        ))
 
     return chunks
