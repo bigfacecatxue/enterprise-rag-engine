@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     collection_name: str = "documents"
     retrieval_top_k: int = 50
     rerank_top_n: int = 5
+    # Neighbour expansion radius: each reranked child is expanded to
+    # [seq-R, seq+R] children within the same document. R=0 disables.
+    # R=2 (5-child windows) wins pass@5/@10 vs the old fixed-bucket parents
+    # on FinanceBench; see backend/eval/PARENT_CHILD_RESEARCH.md.
+    expand_radius: int = 2
 
     # LLM (answer generation)
     anthropic_api_key: str = ""

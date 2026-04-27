@@ -53,7 +53,7 @@ def test_expand_api_failure_returns_original():
     assert result == "What was revenue?"
 
 
-@patch("rag_engine.retrieval.engine.expand_to_parents")
+@patch("rag_engine.retrieval.engine.expand_to_neighbours")
 @patch("rag_engine.retrieval.engine.hybrid_search")
 async def _run_retrieve(mock_search, mock_expand):
     """Helper: not a test, used by test below."""

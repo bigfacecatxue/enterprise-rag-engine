@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from rag_engine.models.schemas import ChunkMetadata, SearchResult
-from rag_engine.retrieval.search import expand_to_parents, hybrid_search
+from rag_engine.retrieval.search import expand_to_neighbours, hybrid_search
 
 
 def _make_point(point_id, text, score=0.9, company="TestCorp"):
@@ -23,19 +23,24 @@ def _make_point(point_id, text, score=0.9, company="TestCorp"):
 
 
 def _make_child_result(
-    chunk_id: str, text: str, score: float = 0.9, parent_id: str = "p1"
+    chunk_id: str,
+    text: str,
+    score: float = 0.9,
+    document_id: str = "doc1",
+    sequence_index: int = 0,
 ) -> SearchResult:
     return SearchResult(
         chunk_id=chunk_id,
         text=text,
         score=score,
         metadata=ChunkMetadata(
-            document_id="doc1",
+            document_id=document_id,
             source_file="test.pdf",
             company_name="TestCorp",
             page_number=1,
             chunk_type="child",
-            parent_id=parent_id,
+            parent_id=None,
+            sequence_index=sequence_index,
         ),
     )
 
@@ -101,165 +106,140 @@ async def test_hybrid_search_empty_results():
     assert results == []
 
 
-# --- expand_to_parents tests ---
+# --- expand_to_neighbours tests ---
 
 
-def _make_parent_point(
-    point_id: str,
-    child_ids: list[str],
-    start_index: int,
-    document_id: str = "doc1",
-):
-    """Mock Qdrant point for a sliding-window parent (payload-only)."""
+def _make_neighbour_point(point_id: str, text: str, sequence_index: int):
+    """Mock Qdrant scroll-result point for a neighbour child chunk."""
     point = MagicMock()
     point.id = point_id
-    point.payload = {
-        "child_ids": child_ids,
-        "start_index": start_index,
-        "document_id": document_id,
-    }
+    point.payload = {"text": text, "sequence_index": sequence_index}
     return point
 
 
-def _make_child_payload_point(point_id: str, text: str):
-    """Mock Qdrant point for a child chunk (used when a merged window
-    references children not in the input results)."""
-    point = MagicMock()
-    point.id = point_id
-    point.payload = {"text": text}
-    return point
+def _scroll_returning(points: list):
+    """Configure AsyncMock.scroll to return (points, None) like Qdrant does."""
+    return (points, None)
 
 
 @pytest.mark.asyncio
-async def test_expand_to_parents_single_child_window():
-    """A single child whose parent window is just itself should round-trip its text."""
+async def test_expand_to_neighbours_radius_zero_is_noop():
+    """radius=0 should return inputs unchanged."""
     client = AsyncMock()
-    client.retrieve.return_value = [
-        _make_parent_point("p1", child_ids=["c1"], start_index=5),
-    ]
+    children = [_make_child_result("c1", "text", sequence_index=5)]
+    expanded = await expand_to_neighbours(client, "test_col", children, radius=0)
+    assert expanded == children
+    client.scroll.assert_not_awaited()
 
-    children = [_make_child_result("c1", "child text", parent_id="p1")]
-    expanded = await expand_to_parents(client, "test_col", children)
+
+@pytest.mark.asyncio
+async def test_expand_to_neighbours_single_child_radius_1():
+    """One reranked child with radius=1 fetches itself + adjacent siblings."""
+    client = AsyncMock()
+    client.scroll.return_value = _scroll_returning([
+        _make_neighbour_point("c4", "before", 4),
+        _make_neighbour_point("c5", "self",   5),
+        _make_neighbour_point("c6", "after",  6),
+    ])
+
+    children = [_make_child_result("c5", "self", sequence_index=5)]
+    expanded = await expand_to_neighbours(client, "test_col", children, radius=1)
 
     assert len(expanded) == 1
-    assert expanded[0].text == "child text"
+    assert expanded[0].text == "before\n\nself\n\nafter"
     assert expanded[0].metadata.chunk_type == "parent"
 
 
 @pytest.mark.asyncio
-async def test_expand_to_parents_merges_overlapping_windows():
-    """Two children with overlapping parent windows should produce one
-    merged block containing the union of their child text."""
+async def test_expand_to_neighbours_merges_overlapping_ranges_in_same_doc():
+    """Two reranked children whose [n-R, n+R] windows overlap merge into
+    one block ordered by sequence_index."""
     client = AsyncMock()
-    parent_points = [
-        # p_for_c2: window covers [c1, c2, c3] starting at index 1
-        _make_parent_point("p2", child_ids=["c1", "c2", "c3"], start_index=1),
-        # p_for_c3: window covers [c2, c3, c4] starting at index 2 — overlaps p2
-        _make_parent_point("p3", child_ids=["c2", "c3", "c4"], start_index=2),
-    ]
-    extra_child_points = [
-        _make_child_payload_point("c1", "first"),
-        _make_child_payload_point("c4", "fourth"),
-    ]
-    client.retrieve.side_effect = [parent_points, extra_child_points]
+    # child c5 (idx=5, range [4..6]) and c6 (idx=6, range [5..7]) overlap → merged [4..7]
+    client.scroll.return_value = _scroll_returning([
+        _make_neighbour_point("c4", "four",  4),
+        _make_neighbour_point("c5", "five",  5),
+        _make_neighbour_point("c6", "six",   6),
+        _make_neighbour_point("c7", "seven", 7),
+    ])
 
     children = [
-        _make_child_result("c2", "second", score=0.95, parent_id="p2"),
-        _make_child_result("c3", "third", score=0.80, parent_id="p3"),
+        _make_child_result("c5", "five", score=0.95, sequence_index=5),
+        _make_child_result("c6", "six",  score=0.80, sequence_index=6),
     ]
-    expanded = await expand_to_parents(client, "test_col", children)
+    expanded = await expand_to_neighbours(client, "test_col", children, radius=1)
 
     assert len(expanded) == 1
-    assert expanded[0].text == "first\n\nsecond\n\nthird\n\nfourth"
-    # Ranked by best contributing child score (c2 at 0.95)
-    assert expanded[0].score == 0.95
+    assert expanded[0].text == "four\n\nfive\n\nsix\n\nseven"
+    assert expanded[0].score == 0.95  # best contributing child
+    assert client.scroll.await_count == 1  # one merged range → one query
 
 
 @pytest.mark.asyncio
-async def test_expand_to_parents_does_not_merge_across_documents():
-    """Windows from different documents must not merge even if their per-doc
-    child indices overlap (each document numbers its children from 0)."""
+async def test_expand_to_neighbours_does_not_merge_across_documents():
+    """Children from different docs at the same per-doc sequence_index
+    must produce separate blocks."""
     client = AsyncMock()
-    client.retrieve.return_value = [
-        _make_parent_point("pA", child_ids=["A_c5"], start_index=5, document_id="docA"),
-        _make_parent_point("pB", child_ids=["B_c5"], start_index=5, document_id="docB"),
+    # Two scroll calls — one per doc. side_effect cycles per call.
+    client.scroll.side_effect = [
+        _scroll_returning([_make_neighbour_point("A_c5", "from A", 5)]),
+        _scroll_returning([_make_neighbour_point("B_c5", "from B", 5)]),
     ]
 
     children = [
-        SearchResult(
-            chunk_id="A_c5",
-            text="from doc A",
-            score=0.9,
-            metadata=ChunkMetadata(
-                document_id="docA", source_file="A.pdf",
-                chunk_type="child", parent_id="pA",
-            ),
-        ),
-        SearchResult(
-            chunk_id="B_c5",
-            text="from doc B",
-            score=0.8,
-            metadata=ChunkMetadata(
-                document_id="docB", source_file="B.pdf",
-                chunk_type="child", parent_id="pB",
-            ),
-        ),
+        _make_child_result("A_c5", "from A", score=0.9,
+                           document_id="docA", sequence_index=5),
+        _make_child_result("B_c5", "from B", score=0.8,
+                           document_id="docB", sequence_index=5),
     ]
-    expanded = await expand_to_parents(client, "test_col", children)
+    expanded = await expand_to_neighbours(client, "test_col", children, radius=1)
 
     assert len(expanded) == 2
-    texts = {r.text for r in expanded}
-    assert texts == {"from doc A", "from doc B"}
+    assert {r.text for r in expanded} == {"from A", "from B"}
 
 
 @pytest.mark.asyncio
-async def test_expand_to_parents_disjoint_windows():
-    """Two children with non-overlapping parent windows yield two results,
-    ranked by score descending."""
+async def test_expand_to_neighbours_disjoint_ranges_in_same_doc():
+    """Two reranked children far apart in the same doc → two separate
+    blocks, ranked by score descending."""
     client = AsyncMock()
-    client.retrieve.return_value = [
-        _make_parent_point("p_low", child_ids=["c10"], start_index=10),
-        _make_parent_point("p_high", child_ids=["c100"], start_index=100),
+    client.scroll.side_effect = [
+        _scroll_returning([_make_neighbour_point("c10", "early", 10)]),
+        _scroll_returning([_make_neighbour_point("c100", "later", 100)]),
     ]
 
     children = [
-        _make_child_result("c10", "early text", score=0.7, parent_id="p_low"),
-        _make_child_result("c100", "later text", score=0.9, parent_id="p_high"),
+        _make_child_result("c10",  "early", score=0.7, sequence_index=10),
+        _make_child_result("c100", "later", score=0.9, sequence_index=100),
     ]
-    expanded = await expand_to_parents(client, "test_col", children)
+    expanded = await expand_to_neighbours(client, "test_col", children, radius=1)
 
     assert len(expanded) == 2
-    # Sorted by score desc — later text (0.9) should come first
-    assert expanded[0].text == "later text"
-    assert expanded[1].text == "early text"
+    assert expanded[0].text == "later"  # higher score first
+    assert expanded[1].text == "early"
 
 
 @pytest.mark.asyncio
-async def test_expand_to_parents_preserves_no_parent_results():
-    """Children without parent_id should be kept as-is."""
+async def test_expand_to_neighbours_preserves_no_doc_results():
+    """Children without document_id are passed through untouched."""
     client = AsyncMock()
-    client.retrieve.return_value = []
-
-    child_no_parent = SearchResult(
+    orphan = SearchResult(
         chunk_id="c1",
-        text="orphan child",
+        text="orphan",
         score=0.9,
         metadata=ChunkMetadata(
-            document_id="doc1",
+            document_id="",  # no doc → can't fetch neighbours
             source_file="test.pdf",
             chunk_type="child",
-            parent_id=None,
         ),
     )
-    expanded = await expand_to_parents(client, "test_col", [child_no_parent])
-
+    expanded = await expand_to_neighbours(client, "test_col", [orphan], radius=1)
     assert len(expanded) == 1
-    assert expanded[0].text == "orphan child"
+    assert expanded[0].text == "orphan"
 
 
 @pytest.mark.asyncio
-async def test_expand_to_parents_empty_input():
-    """Empty input should return empty output."""
+async def test_expand_to_neighbours_empty_input():
     client = AsyncMock()
-    expanded = await expand_to_parents(client, "test_col", [])
+    expanded = await expand_to_neighbours(client, "test_col", [], radius=1)
     assert expanded == []

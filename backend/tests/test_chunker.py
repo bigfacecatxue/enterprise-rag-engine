@@ -17,9 +17,9 @@ def test_create_chunks_empty_input():
     assert chunks == []
 
 
-def test_create_chunks_produces_parents_and_children():
-    """Should create both parent and child chunks."""
-    texts = ["Hello world. " * 50]  # ~650 chars → 1 parent, potentially multiple children
+def test_create_chunks_produces_only_children():
+    """Pseudo-parent strategy emits only child chunks."""
+    texts = ["Hello world. " * 50]
     chunks = create_chunks(
         texts,
         document_id="doc1",
@@ -30,11 +30,20 @@ def test_create_chunks_produces_parents_and_children():
         child_chunk_overlap=50,
     )
     assert len(chunks) > 0
+    assert all(c.metadata.chunk_type == "child" for c in chunks)
 
-    parents = [c for c in chunks if c.metadata.chunk_type == "parent"]
-    children = [c for c in chunks if c.metadata.chunk_type == "child"]
-    assert len(parents) >= 1
-    assert len(children) >= 1
+
+def test_create_chunks_sequence_index_is_dense_and_ordered():
+    """sequence_index should be 0..N-1 across all children of a document."""
+    texts = ["Content. " * 100]
+    chunks = create_chunks(
+        texts,
+        document_id="doc1",
+        source_file="test.pdf",
+        child_chunk_size=256,
+    )
+    indices = [c.metadata.sequence_index for c in chunks]
+    assert indices == list(range(len(chunks)))
 
 
 def test_create_chunks_metadata_preserved():
@@ -52,20 +61,18 @@ def test_create_chunks_metadata_preserved():
         assert chunk.metadata.company_name == "ACME"
 
 
-def test_create_chunks_child_references_parent():
-    """Child chunks should reference their parent's ID."""
-    texts = ["Content. " * 100]  # Enough text for parent + children
+def test_create_chunks_no_parent_id_with_pseudo_parents():
+    """Pseudo-parent children carry parent_id=None — neighbours are
+    looked up at retrieval time via sequence_index."""
+    texts = ["Content. " * 100]
     chunks = create_chunks(
         texts,
         document_id="doc1",
         source_file="test.pdf",
-        parent_chunk_size=2048,
         child_chunk_size=512,
     )
-    parents = {c.id for c in chunks if c.metadata.chunk_type == "parent"}
-    children = [c for c in chunks if c.metadata.chunk_type == "child"]
-    for child in children:
-        assert child.metadata.parent_id in parents
+    assert chunks
+    assert all(c.metadata.parent_id is None for c in chunks)
 
 
 def test_create_chunks_ids_are_valid_uuids():
@@ -166,8 +173,9 @@ def test_table_chunk_has_table_content_type():
     assert any(c.metadata.content_type == "table" for c in children)
 
 
-def test_mixed_content_parent_type():
-    """A parent with both text and table children should be 'mixed'."""
+def test_table_and_text_children_have_distinct_content_types():
+    """With pseudo-parents there's no parent-level content_type, but
+    each child still carries its own ('text' or 'table')."""
     texts = [
         "Some introductory text about revenue.\n\n"
         "| Revenue | 2022 | 2021 |\n|---|---|---|\n| Total | 100 | 90 |\n\n"
@@ -177,13 +185,11 @@ def test_mixed_content_parent_type():
         texts,
         document_id="doc1",
         source_file="test.pdf",
-        parent_chunk_size=8000,
         child_chunk_size=2000,
     )
-    parents = [c for c in chunks if c.metadata.chunk_type == "parent"]
-    assert len(parents) >= 1
-    # Parent should be "mixed" since it contains both text and table
-    assert any(p.metadata.content_type == "mixed" for p in parents)
+    types = {c.metadata.content_type for c in chunks}
+    assert "text" in types
+    assert "table" in types
 
 
 def test_text_only_content_type():

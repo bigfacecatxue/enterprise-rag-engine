@@ -16,12 +16,13 @@ class ChunkMetadata(BaseModel):
     source_file: str
     company_name: str = ""
     page_number: int = 0
-    chunk_type: str = "child"  # "parent" or "child"
+    chunk_type: str = "child"  # always "child" with pseudo-parents; kept for compat
     parent_id: str | None = None
     content_type: str = "text"  # "text", "table", or "mixed"
-    # Sliding-window parent fields (parents only)
-    child_ids: list[str] = Field(default_factory=list)
-    start_index: int = 0
+    # Global child position within its document — used at retrieval time
+    # to fetch neighbours via Qdrant range filter (vector-DB-native parent
+    # expansion), so we don't store separate parent objects.
+    sequence_index: int = 0
 
 
 class Chunk(BaseModel):

@@ -166,18 +166,17 @@ def create_chunks(
     document_id: str,
     source_file: str,
     company_name: str = "",
-    parent_chunk_size: int = 2048,  # accepted for compat; sliding window ignores
+    parent_chunk_size: int = 2048,  # accepted for compat; pseudo-parents ignore
     child_chunk_size: int = 512,
     child_chunk_overlap: int = 50,
 ) -> list[Chunk]:
-    """Create table-aware sliding-window parent-child chunks.
+    """Create table-aware child chunks with global sequence indices.
 
-    Each child gets a unique parent whose text is the concatenation of
-    [child_{n-1}, child_n, child_{n+1}] (clamped at boundaries). Parents
-    carry `child_ids` and `start_index` so retrieval-time expansion can
-    merge overlapping windows back into a single contiguous block.
+    No parent objects are emitted: with the pseudo-parents strategy, parent
+    context is recovered at retrieval time by querying Qdrant for neighbours
+    of each reranked child within the same document (using `sequence_index`).
     """
-    del parent_chunk_size  # no longer used; window is by child count
+    del parent_chunk_size  # pseudo-parents don't need a parent size
 
     if not texts:
         return []
@@ -222,67 +221,27 @@ def create_chunks(
     if not child_pieces:
         return []
 
-    # Pre-compute child UUIDs and per-child page numbers (cumulative offset).
-    n_children = len(child_pieces)
-    child_uuids: list[str] = []
-    child_pages: list[int] = []
-    running_offset = 0
-    for n, (piece_text, _piece_type) in enumerate(child_pieces):
-        child_uuids.append(
-            _deterministic_uuid(f"{document_id}_c_{n}_{piece_text[:64]}")
-        )
-        child_pages.append(_page_for_offset(running_offset))
-        running_offset += len(piece_text) + 2  # +2 for join separator
-
     chunks: list[Chunk] = []
-
-    for n in range(n_children):
-        win_start = max(0, n - 1)
-        win_end = min(n_children, n + 2)  # exclusive
-        window = child_pieces[win_start:win_end]
-        window_ids = child_uuids[win_start:win_end]
-
-        parent_text = "\n\n".join(t for t, _ in window)
-        parent_types = {ct for _, ct in window}
-        parent_content_type = (
-            "table" if parent_types == {"table"}
-            else "mixed" if "table" in parent_types
-            else "text"
+    running_offset = 0
+    for n, (child_text, child_type) in enumerate(child_pieces):
+        page_num = _page_for_offset(running_offset)
+        child_uuid = _deterministic_uuid(
+            f"{document_id}_c_{n}_{child_text[:64]}"
         )
-        parent_uuid = _deterministic_uuid(
-            f"{document_id}_p_{n}_{parent_text[:64]}"
-        )
-
         chunks.append(Chunk(
-            id=parent_uuid,
-            text=parent_text,
-            metadata=ChunkMetadata(
-                document_id=document_id,
-                source_file=source_file,
-                company_name=company_name,
-                page_number=child_pages[n],
-                chunk_type="parent",
-                parent_id=None,
-                content_type=parent_content_type,
-                child_ids=window_ids,
-                start_index=win_start,
-            ),
-        ))
-
-        child_text, child_type = child_pieces[n]
-        chunks.append(Chunk(
-            id=child_uuids[n],
+            id=child_uuid,
             text=child_text,
             metadata=ChunkMetadata(
                 document_id=document_id,
                 source_file=source_file,
                 company_name=company_name,
-                page_number=child_pages[n],
+                page_number=page_num,
                 chunk_type="child",
-                parent_id=parent_uuid,
+                parent_id=None,
                 content_type=child_type,
-                start_index=n,
+                sequence_index=n,
             ),
         ))
+        running_offset += len(child_text) + 2  # +2 for join separator
 
     return chunks

@@ -23,7 +23,7 @@ def _make_result(chunk_id: str, text: str) -> SearchResult:
 
 
 @pytest.mark.asyncio
-@patch("rag_engine.retrieval.engine.expand_to_parents", new_callable=AsyncMock)
+@patch("rag_engine.retrieval.engine.expand_to_neighbours", new_callable=AsyncMock)
 @patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
 async def test_retrieve_uses_generator(mock_search, mock_expand):
     """Generator should be called with query and reranked sources."""
@@ -64,7 +64,7 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
 
 
 @pytest.mark.asyncio
-@patch("rag_engine.retrieval.engine.expand_to_parents", new_callable=AsyncMock)
+@patch("rag_engine.retrieval.engine.expand_to_neighbours", new_callable=AsyncMock)
 @patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
 async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expand):
     """With no search results, generator should still be called and return fallback."""

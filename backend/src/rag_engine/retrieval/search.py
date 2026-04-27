@@ -6,6 +6,7 @@ import logging
 
 from qdrant_client import AsyncQdrantClient, models
 
+from rag_engine.config import settings
 from rag_engine.models.schemas import ChunkMetadata, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,8 @@ async def hybrid_search(
                     page_number=payload.get("page_number", 0),
                     chunk_type=payload.get("chunk_type", "child"),
                     parent_id=payload.get("parent_id"),
+                    content_type=payload.get("content_type", "text"),
+                    sequence_index=payload.get("sequence_index", 0),
                 ),
             )
         )
@@ -86,136 +89,113 @@ async def hybrid_search(
     return search_results
 
 
-async def expand_to_parents(
+async def expand_to_neighbours(
     client: AsyncQdrantClient,
     collection_name: str,
     results: list[SearchResult],
+    radius: int | None = None,
 ) -> list[SearchResult]:
-    """Expand reranked children into merged sliding-window parent blocks.
+    """Expand each reranked child to its neighbouring children in the same doc.
 
-    Each child has a unique parent (1:1) whose payload carries `child_ids`
-    (the ordered window) and `start_index` (window's first child position).
-    Adjacent or overlapping windows are merged into a single contiguous
-    block; the union of children is fetched and concatenated. Output is
-    ranked by the best child score within each merged block.
+    For each child at sequence_index `n` in `document_id` D, fetch siblings at
+    indices `[n - radius, n + radius]`. Children belonging to the same merged
+    range within the same document are concatenated in sequence order; ranges
+    are ranked by the best contributing child's score (descending).
+
+    `radius=0` is equivalent to a no-op (returns the inputs as-is).
     """
     if not results:
         return results
 
-    # Keep the best-scored child per parent. With 1:1 sliding-window mapping
-    # parents are unique, but this guards against collection drift.
-    best_child_per_parent: dict[str, SearchResult] = {}
-    no_parent: list[SearchResult] = []
-    for r in results:
-        pid = r.metadata.parent_id
-        if not pid:
-            no_parent.append(r)
-            continue
-        existing = best_child_per_parent.get(pid)
-        if existing is None or r.score > existing.score:
-            best_child_per_parent[pid] = r
-
-    if not best_child_per_parent:
+    r = settings.expand_radius if radius is None else radius
+    if r <= 0:
         return results
 
-    # Fetch parents to read their window descriptors.
-    parent_ids = list(best_child_per_parent.keys())
-    try:
-        parent_points = await client.retrieve(
-            collection_name=collection_name,
-            ids=parent_ids,
-            with_payload=True,
-        )
-    except Exception:
-        logger.warning("Failed to fetch parent chunks, returning child results")
-        return results
-
-    # Each parent → (doc_id, start, end_exclusive, child_ids, contributing child).
-    # doc_id is required because child indices are per-document, so windows
-    # from different documents must NEVER merge even if their indices overlap.
-    parent_info: list[tuple[str, int, int, list[str], SearchResult]] = []
-    for point in parent_points:
-        payload = point.payload or {}
-        cids = payload.get("child_ids") or []
-        if not cids:
+    # Group reranked children by document_id; per doc, compute merged
+    # neighbour ranges using the [seq-R, seq+R] window of each child.
+    by_doc: dict[str, list[SearchResult]] = {}
+    no_doc: list[SearchResult] = []
+    for res in results:
+        doc_id = res.metadata.document_id
+        if not doc_id:
+            no_doc.append(res)
             continue
-        doc_id = payload.get("document_id", "")
-        start = int(payload.get("start_index", 0))
-        end = start + len(cids)
-        pid = str(point.id)
-        contributing = best_child_per_parent.get(pid)
-        if contributing is None:
-            continue
-        parent_info.append((doc_id, start, end, list(cids), contributing))
-
-    if not parent_info:
-        return results
-
-    # Sort by (doc_id, start); merge overlapping/adjacent ranges within the
-    # same doc only.
-    parent_info.sort(key=lambda x: (x[0], x[1]))
-    merged: list[tuple[str, int, int, list[str], list[SearchResult]]] = []
-    for doc_id, start, end, cids, contributing in parent_info:
-        if (
-            merged
-            and merged[-1][0] == doc_id
-            and start <= merged[-1][2]
-        ):
-            m_doc, m_start, m_end, m_cids, m_children = merged[-1]
-            new_end = max(m_end, end)
-            extra = cids[m_end - start:] if m_end > start else cids
-            merged[-1] = (
-                m_doc,
-                m_start,
-                new_end,
-                m_cids + extra,
-                m_children + [contributing],
-            )
-        else:
-            merged.append((doc_id, start, end, cids, [contributing]))
-
-    # Fetch text for all unique children referenced by merged blocks.
-    all_child_ids: list[str] = []
-    seen: set[str] = set()
-    for _, _, _, cids, _ in merged:
-        for cid in cids:
-            if cid not in seen:
-                seen.add(cid)
-                all_child_ids.append(cid)
-
-    child_text_map: dict[str, str] = {r.chunk_id: r.text for r in results}
-    missing = [cid for cid in all_child_ids if cid not in child_text_map]
-    if missing:
-        try:
-            child_points = await client.retrieve(
-                collection_name=collection_name,
-                ids=missing,
-                with_payload=True,
-            )
-            for point in child_points:
-                payload = point.payload or {}
-                child_text_map[str(point.id)] = payload.get("text", "")
-        except Exception:
-            logger.warning("Failed to fetch child texts for merged parents")
+        by_doc.setdefault(doc_id, []).append(res)
 
     expanded: list[SearchResult] = []
-    for _, _, _, cids, contributing in merged:
-        merged_text = "\n\n".join(child_text_map.get(cid, "") for cid in cids)
-        best = max(contributing, key=lambda r: r.score)
-        expanded.append(SearchResult(
-            chunk_id=best.chunk_id,
-            text=merged_text,
-            score=best.score,
-            metadata=ChunkMetadata(
-                document_id=best.metadata.document_id,
-                source_file=best.metadata.source_file,
-                company_name=best.metadata.company_name,
-                page_number=best.metadata.page_number,
-                chunk_type="parent",
-                parent_id=best.metadata.parent_id,
-                content_type=best.metadata.content_type,
-            ),
-        ))
 
-    expanded.sort(key=lambda r: r.score, reverse=True)
-    return expanded + no_parent
+    for doc_id, doc_results in by_doc.items():
+        # Sort children by sequence_index, then merge their [n-R, n+R] windows.
+        doc_results_sorted = sorted(
+            doc_results, key=lambda x: x.metadata.sequence_index
+        )
+        merged: list[tuple[int, int, list[SearchResult]]] = []
+        for res in doc_results_sorted:
+            n = res.metadata.sequence_index
+            lo, hi = n - r, n + r
+            if merged and lo <= merged[-1][1] + 1:
+                m_lo, m_hi, m_children = merged[-1]
+                merged[-1] = (m_lo, max(m_hi, hi), m_children + [res])
+            else:
+                merged.append((lo, hi, [res]))
+
+        # For each merged range, fetch all children in [m_lo, m_hi] from Qdrant.
+        for m_lo, m_hi, m_children in merged:
+            try:
+                points, _ = await client.scroll(
+                    collection_name=collection_name,
+                    scroll_filter=models.Filter(
+                        must=[
+                            models.FieldCondition(
+                                key="document_id",
+                                match=models.MatchValue(value=doc_id),
+                            ),
+                            models.FieldCondition(
+                                key="sequence_index",
+                                range=models.Range(
+                                    gte=max(0, m_lo),
+                                    lte=m_hi,
+                                ),
+                            ),
+                        ]
+                    ),
+                    limit=(m_hi - max(0, m_lo) + 1),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to fetch neighbours for doc %s [%d..%d]",
+                    doc_id, m_lo, m_hi,
+                )
+                # Fall back to using the input children's text.
+                expanded.extend(m_children)
+                continue
+
+            sorted_points = sorted(
+                points,
+                key=lambda p: int((p.payload or {}).get("sequence_index", 0)),
+            )
+            merged_text = "\n\n".join(
+                (p.payload or {}).get("text", "") for p in sorted_points
+            )
+
+            best = max(m_children, key=lambda x: x.score)
+            expanded.append(SearchResult(
+                chunk_id=best.chunk_id,
+                text=merged_text or best.text,
+                score=best.score,
+                metadata=ChunkMetadata(
+                    document_id=best.metadata.document_id,
+                    source_file=best.metadata.source_file,
+                    company_name=best.metadata.company_name,
+                    page_number=best.metadata.page_number,
+                    chunk_type="parent",
+                    parent_id=None,
+                    content_type=best.metadata.content_type,
+                    sequence_index=best.metadata.sequence_index,
+                ),
+            ))
+
+    expanded.sort(key=lambda x: x.score, reverse=True)
+    return expanded + no_doc

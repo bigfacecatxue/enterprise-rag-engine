@@ -20,7 +20,7 @@ from rag_engine.models.schemas import (
 )
 from rag_engine.retrieval.expander import QueryExpander
 from rag_engine.retrieval.reranker import Reranker
-from rag_engine.retrieval.search import expand_to_parents, hybrid_search
+from rag_engine.retrieval.search import expand_to_neighbours, hybrid_search
 
 
 async def retrieve(
@@ -70,7 +70,7 @@ async def retrieve(
     reranked = reranker.rerank(query=query, results=results, top_n=n)
 
     # Expand child chunks to parent text for richer context
-    reranked = await expand_to_parents(client, collection, reranked)
+    reranked = await expand_to_neighbours(client, collection, reranked)
 
     # Generate answer with original query
     answer = await generator.generate(query=query, sources=reranked)
@@ -123,7 +123,7 @@ async def retrieve_stream(
         reranked = reranker.rerank(query=query, results=results, top_n=n)
 
         # Expand child chunks to parent text for richer context
-        reranked = await expand_to_parents(client, collection, reranked)
+        reranked = await expand_to_neighbours(client, collection, reranked)
 
         yield SSESourcesEvent(sources=reranked)
 

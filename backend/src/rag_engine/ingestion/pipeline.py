@@ -24,7 +24,9 @@ async def ensure_collection(
 ) -> None:
     """Create the Qdrant collection if it doesn't exist.
 
-    Uses named vectors: 'dense' (384-dim) + 'sparse' (BM25).
+    Uses named vectors: 'dense' (384-dim) + 'sparse' (BM25). Adds payload
+    indexes on `document_id` (keyword) and `sequence_index` (integer) so
+    neighbour-expansion range queries hit an index.
     """
     collections = await client.get_collections()
     existing = [c.name for c in collections.collections]
@@ -44,6 +46,18 @@ async def ensure_collection(
                 modifier=models.Modifier.IDF,
             ),
         },
+    )
+
+    # Indexes used by neighbour expansion in retrieval/search.expand_to_neighbours.
+    await client.create_payload_index(
+        collection_name=collection_name,
+        field_name="document_id",
+        field_schema=models.PayloadSchemaType.KEYWORD,
+    )
+    await client.create_payload_index(
+        collection_name=collection_name,
+        field_name="sequence_index",
+        field_schema=models.PayloadSchemaType.INTEGER,
     )
 
 
@@ -105,36 +119,27 @@ async def ingest_pdf(
             chunks, full_text, client=anthropic_client,
         )
 
-    # Partition: only children get embedded; parents are upserted payload-only.
-    children = [c for c in chunks if c.metadata.chunk_type == "child"]
-    parents = [c for c in chunks if c.metadata.chunk_type == "parent"]
-
-    # Embed and upsert children in batches to avoid OOM on large documents.
+    # Embed and upsert in batches to avoid OOM on large documents. With
+    # pseudo-parents there are no parent chunks — all chunks are children.
     if embedder is None:
         embedder = Embedder()
 
     batch_size = settings.ingestion_batch_size
     total_upserted = 0
-    for start in range(0, len(children), batch_size):
-        batch = children[start : start + batch_size]
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start : start + batch_size]
         batch_texts = [strip_markdown_for_embedding(c.text) for c in batch]
         logger.info(
-            "Embedding batch %d-%d of %d children...",
-            start, start + len(batch), len(children),
+            "Embedding batch %d-%d of %d...",
+            start, start + len(batch), len(chunks),
         )
         dense_embeddings = embedder.embed_texts(batch_texts)
         sparse_embeddings = embedder.embed_sparse(batch_texts)
 
-        points = _build_child_points(batch, dense_embeddings, sparse_embeddings)
+        points = _build_points(batch, dense_embeddings, sparse_embeddings)
         await client.upsert(collection_name=collection, points=points)
         total_upserted += len(points)
-        logger.info("Upserted %d / %d children", total_upserted, len(children))
-
-    # Upsert parents payload-only (no vectors — never queried by vector search).
-    if parents:
-        parent_points = _build_parent_points(parents)
-        await client.upsert(collection_name=collection, points=parent_points)
-        logger.info("Upserted %d parent points (payload-only)", len(parent_points))
+        logger.info("Upserted %d / %d points", total_upserted, len(chunks))
 
     return document_id, len(chunks)
 
@@ -150,17 +155,16 @@ def _chunk_payload(chunk: Chunk) -> dict:
         "chunk_type": chunk.metadata.chunk_type,
         "parent_id": chunk.metadata.parent_id,
         "content_type": chunk.metadata.content_type,
-        "child_ids": chunk.metadata.child_ids,
-        "start_index": chunk.metadata.start_index,
+        "sequence_index": chunk.metadata.sequence_index,
     }
 
 
-def _build_child_points(
+def _build_points(
     chunks: list[Chunk],
     dense_embeddings: list[list[float]],
     sparse_embeddings: list[dict],
 ) -> list[models.PointStruct]:
-    """Build Qdrant point structs for child chunks (with dense + sparse vectors)."""
+    """Build Qdrant point structs from chunks and embeddings."""
     points = []
     for chunk, dense_vec, sparse_vec in zip(
         chunks, dense_embeddings, sparse_embeddings, strict=True
@@ -177,19 +181,3 @@ def _build_child_points(
             payload=_chunk_payload(chunk),
         ))
     return points
-
-
-def _build_parent_points(chunks: list[Chunk]) -> list[models.PointStruct]:
-    """Build payload-only Qdrant points for parent chunks (no vectors).
-
-    Qdrant accepts points that omit all named vectors; parents are never
-    queried by similarity, only fetched by ID via expand_to_parents.
-    """
-    return [
-        models.PointStruct(
-            id=chunk.id,
-            vector={},
-            payload=_chunk_payload(chunk),
-        )
-        for chunk in chunks
-    ]
