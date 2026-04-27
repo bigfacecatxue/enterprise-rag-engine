@@ -1,207 +1,224 @@
-# Parent-Child Chunking Research & Sliding-Window Experiment
+# Parent-Child Chunking Research & Experiments
 
 ## Summary
 
-Tested **sliding-window parent chunks (radius 1) + skip parent embedding** against the
-existing fixed-bucket parent-child chunker. Both runs had query expansion **off** so
-the delta is attributable to chunking only.
+Three rounds of experiments on FinanceBench, all with query expansion **off** so
+deltas are attributable to chunking / expansion only. Same 84 PDFs, same
+hybrid + reranker stack, same eval harness.
 
-| Metric | Baseline (fixed-bucket) | Sliding window (radius 1) | Delta |
-|---|---|---|---|
-| pass@5  | 71.33 % | 67.33 % | **−4.00** |
-| pass@10 | **82.00 %** | 76.67 % | **−5.33** |
-| pass@20 | 90.00 % | 81.33 % | **−8.67** |
+| Run | Strategy | pass@5 | pass@10 | pass@20 |
+|---|---|---|---|---|
+| `47a36e22f0a8` | Baseline (fixed-bucket parents, ~5 children/parent) | 71.33 | **82.00** | **90.00** |
+| `c7eefda59379` | Sliding window radius 1 (with cross-doc merge bug) | 66.00 | 74.00 | 78.67 |
+| `a62c6e74702b` | Sliding window radius 1 (post-bugfix) | 67.33 | 76.67 | 81.33 |
+| `d0cd27e4d877` | Pseudo-parents radius 1 (vector-DB-native) | 67.33 | 76.67 | 81.33 |
+| `4f6901ae90a7` | **Pseudo-parents radius 2** (default) | **76.00** (+4.67) | **84.00** (+2.00) | 87.33 (−2.67) |
 
-- Baseline run: `47a36e22f0a8` (2026-04-25) — 84 PDFs, 39,774 chunks, all embedded.
-- Experiment run: `a62c6e74702b` (2026-04-26) — same corpus, 66,756 chunks (33,378 children + 33,378 payload-only parents), only children embedded.
-- Question-level diff: **0 rescued, 8 regressed @10**, 115 pass-in-both, 27 fail-in-both. Full table at `eval/results/sliding_window_comparison_v2.md`.
+**Verdict:** Pseudo-parents at radius 2 beats baseline at the production gate
+(pass@10) and at pass@5. The pass@20 dip (−2.67) is acceptable because the
+production retrieval cap is `rerank_top_n=5` and the LLM-generation gate runs
+on pass@10. Default is now `expand_radius=2`.
 
-**Verdict:** sliding-window with radius 1 + overlap merging *regresses* retrieval on this
-dataset. The "skip parent embedding" half is a clear win (ingestion 22 % faster: 167 → 130 min,
-~6.4k fewer embeddings). The chunking half is not.
+## Architecture: pseudo-parents vs the alternatives
 
-## What we changed
+### Current (pseudo-parents, vector-DB-native)
+- Each child carries `sequence_index: int` (its global position within its
+  document).
+- **No parent objects** in Qdrant. Total points = number of children only.
+- `expand_to_neighbours` queries Qdrant at retrieval time:
+  `document_id == D AND sequence_index ∈ [n − R, n + R]` for each reranked
+  child, then merges overlapping ranges *within the same document* and
+  concatenates child texts in order.
+- Window radius `R` is a query-time setting (`settings.expand_radius`). A/B
+  any radius without re-ingestion.
 
-Implementation lives in: `chunker.py`, `models/schemas.py`, `pipeline.py`, `retrieval/search.py`.
+### Previous (sliding-window parents)
+- Each child got its own parent (1:1) whose payload listed `child_ids` and
+  `start_index`. Parents upserted with `vector={}` (payload-only).
+- Equivalent to pseudo-parents r=1 at the metric level but stored ~33k
+  redundant parent objects. Hit a real cross-doc merge bug because parent
+  metadata didn't carry `document_id` to the merge step.
 
-1. **Chunker (`create_chunks`)**: each child at index *n* gets a unique parent whose text =
-   `"\n\n".join(children[max(0, n−1) : min(N, n+2)])` — i.e. self plus 1 neighbour on each
-   side (radius 1 = 3 children per window). Parent metadata carries `child_ids` and
-   `start_index`. Replaces the previous fixed-bucket grouping (~4–5 children per parent).
-2. **Pipeline**: chunks partitioned into children (embedded + upserted) and parents
-   (upserted with `vector={}`, payload-only). Qdrant accepts named-vector points that
-   omit all named vectors — confirmed at scale (33k payload-only points).
-3. **`expand_to_parents`**: looks up each child's parent, sorts windows by
-   `(document_id, start_index)`, merges overlapping/adjacent windows *within the same
-   document*, fetches the union of children, concatenates child text in window order,
-   ranks merged blocks by best contributing child score.
-4. **Schema**: `ChunkMetadata` gained `child_ids: list[str]` and `start_index: int`.
+### Original (fixed-bucket parents)
+- Children grouped into ~5-child buckets at chunking time; one parent
+  emitted per bucket; both parent and child embedded.
+- Static window. Required re-ingestion to change bucket size. Embedded
+  ~25–30 % of vectors that were never queried.
 
-## Bug found during the experiment
+## Experimental arc (chronological)
 
-First run scored worse than the published numbers above (pass@10 = 0.7400). Inspection of
-question #1 (3M) showed top-5 blocks containing wildly mismatched text. Root cause: the
-merge step sorted parents by `start_index` only and merged any windows whose ranges
-overlapped — without checking they came from the same document. Each document numbers its
-children starting at 0, so windows from different docs at the same start_index were
-silently merged. Example: 3M has three PDFs in the corpus; child #5 in `3M_2018_10K` got
-merged with child #5 in `3M_2022_10K`, yielding Frankenstein blocks that consumed top-k
-slots while displacing the real evidence-bearing chunks.
+### Round 1 — sliding-window radius 1 + skip parent embedding
 
-Fix at `retrieval/search.py`: include `document_id` in the sort key and the merge
-predicate. Regression test added at
-`tests/test_search.py::test_expand_to_parents_does_not_merge_across_documents`.
+Replaced fixed-bucket grouping with each-child-gets-own-parent, parent text =
+`[c_{n−1}, c_n, c_{n+1}]`. Skipped parent embedding (parents upserted
+payload-only). Initial result regressed to pass@10 = 0.7400. Inspection of
+3M's regressions found the cause: a **cross-document merge bug** — the
+merge step sorted parents by `start_index` only, so a parent at start=5 in
+3M's 2018 10-K could merge with a parent at start=5 in 3M's 2022 10-K
+(each document numbers children from 0). Fix: include `document_id` in the
+merge predicate. Regression test added.
 
-The bug accounted for ~2.5 points across pass@5/10/20:
+Post-bugfix: pass@10 = 0.7667, still −5.33 vs baseline.
 
-| Metric | Before fix | After fix | Δ from fix |
-|---|---|---|---|
-| pass@5  | 0.6600 | 0.6733 | +0.0133 |
-| pass@10 | 0.7400 | 0.7667 | +0.0267 |
-| pass@20 | 0.7867 | 0.8133 | +0.0267 |
+### Round 2 — pseudo-parents radius 1
 
-The remainder of the gap to baseline is structural — not a bug.
+Same metric outcome as Round 1 post-bugfix (byte-for-byte: 0 questions
+differ across all 150). Confirmed sliding-window-style parent objects added
+no signal beyond what query-time neighbour expansion provides. Architectural
+simplifications kept: no `child_ids`/`start_index` payload, no parent UUIDs,
+~50 % fewer Qdrant points than Round 1, dynamic radius.
 
-## Why radius 1 lost (structural reasons)
+### Round 3 — pseudo-parents radius 2
 
-Two effects combine; each is mechanical, not implementation-dependent.
+Same collection as Round 2, just `EXPAND_RADIUS=2` at eval time — no
+re-ingestion. Each merged window covers 5 children (~10k chars) ≈ baseline
+parent size. Result: pass@5 +4.67, pass@10 +2.00, pass@20 −2.67. **5 questions
+rescued, 2 regressed at pass@10**. Rescued questions are mostly the
+"permanent failure" pattern from `RETRIEVAL_ANALYSIS.md`:
 
-**1. Smaller per-block context.** Baseline (`parent_chunk_size=8000`,
-`child_chunk_size=2000`) has parents averaging 4–5 children = ~7,170 chars (top-5 mean).
-Sliding window radius 1 has parents averaging 3 children = ~6,463 chars (top-5 mean). The
-evaluator concatenates top-k blocks before checking evidence, so 25–40 % less context per
-slot directly hurts when evidence text is long.
+- AmEx debt securities (SPECIFIC_FACT)
+- Boeing legal battles (SPECIFIC_FACT)
+- PepsiCo legal battles (SPECIFIC_FACT)
+- Corning effective tax rate change (TREND/METRIC)
+- Walmart FY income statement (STMT_REF)
 
-**2. Asymmetry across bucket boundaries.** Fixed-bucket grouping gives a child its full
-bucket as context. When two reranked children straddle a bucket boundary (one at the end
-of bucket A, one at the start of bucket B), the union is **two large blocks** covering
-both halves of the document around the boundary. The sliding-window+merge equivalent
-covers only `[n−1 .. n+2]` of the outermost retrieved children — strictly less. The
-"sliding window fixes evidence-on-boundary" theory is real but rare on this corpus: 0
-questions on FinanceBench fired that case in our run.
+The 2 regressions (3M analyst question, AmEx geographies) want very broad
+doc coverage — they lose at @5/@10 because r=2 concentrates more children
+per slot at the cost of total distinct doc regions.
 
-The merge step makes (1) worse: when several reranked children are adjacent in the doc,
-their windows merge into one big block that consumes a single top-k slot, leaving fewer
-distinct blocks to populate `chunks[:10]` and `chunks[:20]`. That's why pass@20 took the
-biggest hit (−8.67) and pass@5 the smallest (−4.00).
+## Why radius 1 alone wasn't enough — the per-block-context mechanism
+
+Hard-won understanding from Rounds 1 and 2:
+
+The eval metric is bag-of-words **content-word recall** over the
+concatenation of `chunks[:K]` (`metrics.evidence_found`, threshold 0.7). If
+70 % of the evidence's content words appear *anywhere* in the concatenated
+top-K blocks, the question passes. The metric is order-invariant and
+position-invariant.
+
+Same top-20 reranked children in baseline and pseudo-parents r=1, but:
+
+- Baseline parent = ~5 children → each top-K slot carries the reranked
+  child + ~3–4 *neighbour* children of context.
+- Pseudo-parents r=1 window = 3 children → each slot carries the reranked
+  child + only 2 neighbours.
+
+When the evidence's content words physically live in a child that is a
+**neighbour of a top-reranked child but not itself in the top-20**, baseline
+catches it (its wider parent reaches further left/right), r=1 narrowly
+misses (window stops one child short). r=2 restores baseline-equivalent
+neighbour reach.
+
+So the gap was never about "fixed bucket vs dynamic" or about
+`expand_to_parents` vs `expand_to_neighbours` semantics. It was a
+**window-radius mismatch with the underlying retrieval miss rate**: when the
+reranker's top-20 doesn't include every evidence-bearing child, you depend
+on parent expansion to reach the missing one, and a 3-child window simply
+doesn't reach as far as a 5-child window.
+
+Implication: this experiment's signal points firmly at **retrieval-quality
+levers** (table linearization for the reranker, finance-tuned embedder)
+rather than further chunking gymnastics. The pseudo-parents architecture
+gives us radius as a query-time knob for free, but the next gain has to
+come from the reranker actually finding evidence-bearing children more often.
 
 ## What the field actually uses
 
 | Framework | Pattern | How parents are produced |
 |---|---|---|
-| LangChain | `ParentDocumentRetriever` | Pre-defined parent chunks; child stores `parent_id`; parents in a separate doc store. **Static** window. |
+| LangChain | `ParentDocumentRetriever` | Pre-defined parent chunks in a separate doc store; child stores `parent_id`. **Static** window. |
 | LlamaIndex | `SentenceWindowNodeParser` | Each child = one sentence; metadata carries surrounding **5 sentences on each side** (radius 5); window swapped in via `MetadataReplacementPostProcessor`. **Dynamic.** |
-| Vector-DB native ("pseudo parents") | Per-child `document_id` + `sequence_number`; query-time stitch of ±N neighbours. | **Dynamic, no parent objects.** |
+| **Vector-DB native ("pseudo-parents") — what this repo now uses** | Per-child `document_id` + `sequence_index`; query-time stitch of ±R neighbours. | **Dynamic, no parent objects.** |
 
 Recurring numbers across Pinecone, Weaviate, LlamaIndex, Snowflake, Databricks docs:
 
 - Child chunk: 256–512 tokens (or 100–500). LlamaIndex default 1024.
 - Overlap: 10–20 % of chunk size.
-- Parent: 500–2,000 tokens, or "the document section the child belongs to."
-- Top-k: scale with chunk size (LlamaIndex: chunk 1024 → k=2; chunk 512 → k=4). Snowflake
+- Parent / window: 500–2000 tokens, or "the document section the child belongs to."
+- Top-k: scale with chunk size (chunk 1024 → k=2; chunk 512 → k=4). Snowflake
   found top-50 > top-10 on FinanceBench-style queries.
 
 ### Findings specific to financial documents
 
-1. **Structure-aware chunking beats fixed splits by 5–10 points** (Snowflake: ~500 queries
-   over 23k 10-K/10-Q filings).
-2. **Table linearization is the single biggest lever**: Steven B (Medium, "Building a
-   Financial RAG System Pt 5/6") reports recall **52.6 % → 87.7 %** purely by converting
-   raw HTML/markdown tables into linear `"Total net sales | 416,161 | 391,035 | 383,285"`
-   form. We do this for embedding (`embedder.strip_markdown_for_embedding`) but **not for
-   reranking** — see "Recommendations" below.
-3. **Embedding model**: generic `bge-large` ≈ 0.52 Recall@10 on FinanceBench; finance-tuned
-   `Fin-E5` ≈ 0.68 (+30 % relative). Fin-E5 base = `e5-mistral-7b-instruct`, **7 B params,
-   ~14 GB FP16** — does not fit on this machine (no GPU, 7.6 GB RAM). Practical
-   drop-in: `FinLang/finance-embeddings-investopedia` (110 M params, 768-dim,
-   bge-base finetune). Reports 15–20 % recall lift on finance benchmarks.
-4. **Anthropic Contextual Retrieval**: hybrid alone −49 % retrieval failures, +rerank
-   −67 %. Already implemented in this repo, currently disabled (memory note: not worth
-   the cost on this clean corpus).
+1. **Structure-aware chunking beats fixed splits by 5–10 points** (Snowflake,
+   ~500 queries on 23k 10-K/10-Q filings).
+2. **Table linearization** is the single biggest lever: Steven B (Medium,
+   "Building a Financial RAG System Pt 5/6") reports recall **52.6 % → 87.7 %**
+   purely by linearizing HTML/markdown tables. Already done at embedding time
+   in this repo (`embedder.strip_markdown_for_embedding`); **not yet done
+   for the cross-encoder reranker** — see "Recommendations".
+3. **Embedding model**: generic `bge-large` ≈ 0.52 Recall@10 on FinanceBench;
+   finance-tuned `Fin-E5` ≈ 0.68 (+30 % relative). Fin-E5 is e5-mistral-7b
+   (~14 GB FP16) — cannot run on this machine. Practical drop-in:
+   `FinLang/finance-embeddings-investopedia` (110 M params, 768-dim,
+   bge-base finetune). Reports 15–20 % recall lift.
+4. **Anthropic Contextual Retrieval**: hybrid alone −49 % retrieval failures,
+   with rerank −67 %. Already implemented and disabled in this repo.
 
 ## How this repo lines up
 
 | Knob | Current | Field consensus | Verdict |
 |---|---|---|---|
 | Child size | 2,000 chars (~500 tok) | 256–512 tok | ✓ |
-| Parent size (fixed bucket) | 8,000 chars (~2,000 tok) | 500–2,000 tok | ✓ |
+| Parent / window radius | **2 (5 children, ~10k chars)** | 500–2000 tok | ✓ |
 | Overlap | 200 chars (~10 %) | 10–20 % | ✓ |
 | Hybrid (dense + BM25) | yes | yes | ✓ |
 | Cross-encoder rerank | `bge-reranker-v2-m3` | yes | ✓ |
 | Table linearization (embedding) | yes | best practice | ✓ |
 | Table linearization (reranker) | **no** (raw markdown to cross-encoder) | yes | **gap** |
 | Contextual embedding | implemented, disabled | optional | reasonable |
-| Embedding model | `bge-small-en-v1.5` (33 M, 384-dim) | finance-tuned bge-base | **largest fixable gap** |
+| Embedding model | `bge-small-en-v1.5` (33 M, 384-dim) | finance-tuned bge-base | **biggest unused lever** |
 
-## Recommendations
+## Recommendations (next steps)
 
-Ordered by expected impact / cost ratio. The **implementation lives at HEAD with the
-sliding-window code** — pick #1 to revert that and try a more promising direction.
+Ordered by expected impact / cost ratio. The chunking-side gains are landed;
+the remaining levers are on the retrieval side.
 
-### 1. Pseudo-parents (vector-DB-native expansion) — preferred
+### 1. Linearize tables before reranking
 
-Skip parent objects entirely. At ingestion, store on each child:
-- `document_id` (already present)
-- `sequence_index: int` — global index within the document
+The cross-encoder currently scores raw markdown tables (`| col | col |`).
+One-line change in `reranker.py:rerank` — replace `r.text` with
+`strip_markdown_for_embedding(r.text)` in the pair construction. Reuses the
+existing utility. No re-ingestion. Targets the documented "8 of 17 pass@20
+failures are reranking issues" pattern (`RETRIEVAL_ANALYSIS.md` §3).
 
-At retrieval time in `expand_to_parents`, for each reranked child:
-- Query Qdrant for children with `document_id == r.document_id` and
-  `sequence_index ∈ [n − R, n + R]` for radius R.
-- Sort and stitch the neighbour texts; merge overlapping ranges across the top-k.
+### 2. Try `FinLang/finance-embeddings-investopedia`
 
-Properties:
-- Window radius R becomes a **query-time parameter** — A/B radius 1, 2, 3, 5 from a
-  single ingestion.
-- No separate parent storage, no `child_ids` payload, no parent UUIDs. ~50 % fewer Qdrant
-  points than current sliding-window state.
-- Keeps the "skip parent embedding" win (parents don't exist).
-- Trivial fix to the cross-doc bug class — neighbour query naturally filters by
-  `document_id`.
+Drop-in replacement for `bge-small-en-v1.5`. 768-dim instead of 384-dim, ~3×
+weights but CPU-feasible. Bump `DENSE_DIM` to 768, change
+`settings.embedding_model`, re-ingest. Expected lift: 15–20 % recall@10
+based on Snowflake / John Snow Labs benchmarks.
 
-For this dataset specifically, **radius 1 should be sufficient**: ground-truth evidence
-text is 1,700–1,800 chars on average (mean / median), and one child + neighbours covers
-~6,000 chars. We can confirm with a sweep once implemented.
+### 3. Tune `expand_radius` further
 
-### 2. Linearize tables before reranking
+`R=2` is the sweet spot for pass@5/@10 on this dataset, but `R=3` (7 children
+per window, ~14k chars) might lift @5 further at greater @20 cost.
+Trivial to test: `EXPAND_RADIUS=3 python -m rag_engine.eval.runner ...`.
 
-The cross-encoder currently scores raw markdown tables (`| col | col |`). Anecdotal in
-existing failure analysis (`RETRIEVAL_ANALYSIS.md` §3) and supported by the Steven B
-finding that table representation drives most of the recall gap on financial docs.
-Concretely: in `reranker.py:rerank`, build pairs as
-`(query, strip_markdown_for_embedding(r.text))` instead of `(query, r.text)`. One-line
-change, no re-ingestion needed, reusable utility already exists in
-`ingestion/embedder.py`.
+## Files
 
-### 3. Try `FinLang/finance-embeddings-investopedia` as the dense embedder
+Code (all current with pseudo-parents + radius 2 default):
+- `src/rag_engine/config.py` — `expand_radius: int = 2`
+- `src/rag_engine/ingestion/chunker.py` — children-only emission with `sequence_index`
+- `src/rag_engine/ingestion/pipeline.py` — payload indexes on `document_id` + `sequence_index`
+- `src/rag_engine/retrieval/search.py` — `expand_to_neighbours(client, ..., radius=None)`
+- `src/rag_engine/models/schemas.py` — `sequence_index: int` on `ChunkMetadata`
 
-Drop-in for `bge-small-en-v1.5`. 768-dim instead of 384-dim, ~3× weights but still
-CPU-feasible. Requires:
-- Bumping `DENSE_DIM` constant in `pipeline.py` to 768.
-- Updating `settings.embedding_model`.
-- Re-ingestion (the only knob that requires it).
+Tests (`tests/`): `test_chunker.py`, `test_pipeline.py`, `test_search.py`,
+`test_engine.py`, `test_eval_runner.py`, `test_expander.py` — 187 passing.
 
-Expected lift on FinanceBench: 15–20 % relative recall@10 per the Snowflake / John Snow
-Labs benchmarks. Bigger lever than anything chunking-side at this point.
+Eval artifacts (gitignored, regeneratable):
+- `eval/results/47a36e22f0a8_*` — baseline
+- `eval/results/c7eefda59379_*` — sliding window pre-bugfix
+- `eval/results/a62c6e74702b_*` — sliding window post-bugfix
+- `eval/results/d0cd27e4d877_*` — pseudo-parents r=1
+- `eval/results/4f6901ae90a7_*` — pseudo-parents r=2 (canonical)
+- `eval/results/baseline_failures.md`
+- `eval/results/sliding_window_comparison_v2.md`
+- `eval/results/pseudo_parents_r1_vs_baseline.md`
+- `eval/results/pseudo_parents_r2_vs_baseline.md`
 
-### 4. Don't pursue radius >1 sliding window in current form
-
-Bigger radius would partly close the per-block-context gap, but it amplifies the merge
-step's slot-consumption problem. Pseudo-parents (rec. #1) are strictly better — the
-window is dynamic, no merge needed, no wasted parent storage.
-
-## Files modified during this experiment
-
-- `src/rag_engine/ingestion/chunker.py` — sliding-window chunker
-- `src/rag_engine/ingestion/pipeline.py` — partition + payload-only parent upsert
-- `src/rag_engine/retrieval/search.py` — overlap-merging `expand_to_parents` + cross-doc fix
-- `src/rag_engine/models/schemas.py` — `child_ids`, `start_index`
-- `src/rag_engine/retrieval/expander.py` — bonus fix: `api_key=""` no longer falls through to `.env`
-- `tests/test_chunker.py`, `test_pipeline.py`, `test_search.py` — updates + cross-doc regression test
-- `scripts/compare_retrieval.py` — per-question diff tool
-- `eval/results/47a36e22f0a8_*.json` — fresh QE-off baseline
-- `eval/results/c7eefda59379_*.json` — sliding-window run pre-bugfix (kept for the record)
-- `eval/results/a62c6e74702b_*.json` — sliding-window run post-bugfix (canonical experiment)
-- `eval/results/baseline_failures.md`, `sliding_window_comparison_v2.md`
+Tooling: `scripts/compare_retrieval.py` — per-question diff between two runs.
 
 ## Sources
 
