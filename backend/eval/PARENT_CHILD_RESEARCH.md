@@ -13,6 +13,7 @@ hybrid + reranker stack, same eval harness.
 | `a62c6e74702b` | Sliding window radius 1 (post-bugfix) | 67.33 | 76.67 | 81.33 |
 | `d0cd27e4d877` | Pseudo-parents radius 1 (vector-DB-native) | 67.33 | 76.67 | 81.33 |
 | `4f6901ae90a7` | **Pseudo-parents radius 2** (default) | **76.00** (+4.67) | **84.00** (+2.00) | 87.33 (−2.67) |
+| `776d52dd47b0` | Pseudo r=2 + linearized reranker input (reverted) | 73.33 (−2.67) | 84.00 (=) | 88.00 (+0.67) |
 
 **Verdict:** Pseudo-parents at radius 2 beats baseline at the production gate
 (pass@10) and at pass@5. The pass@20 dip (−2.67) is acceptable because the
@@ -85,6 +86,37 @@ rescued, 2 regressed at pass@10**. Rescued questions are mostly the
 The 2 regressions (3M analyst question, AmEx geographies) want very broad
 doc coverage — they lose at @5/@10 because r=2 concentrates more children
 per slot at the cost of total distinct doc regions.
+
+### Round 4 — linearize tables before reranking (reverted)
+
+Tested on top of Round 3: in `reranker.py:rerank`, replaced
+`(query, r.text)` pair construction with
+`(query, strip_markdown_for_embedding(r.text))` so the cross-encoder sees
+the same natural-language form as the embedder, while keeping the original
+markdown in the output for downstream LLM context. One-line change, no
+re-ingestion. Run `776d52dd47b0`.
+
+vs Round 3 (`4f6901ae90a7`):
+
+| Metric | r=2 raw md | r=2 linearized | Delta |
+|---|---|---|---|
+| pass@5  | 76.00 | 73.33 | **−2.67** |
+| pass@10 | 84.00 | 84.00 | 0.00 |
+| pass@20 | 87.33 | 88.00 | +0.67 |
+
+At pass@10 the totals tied but the *passing set* shifted: 2 rescued (3M
+analyst question — one of Round 3's two regressions vs baseline; Ulta
+debt securities), 2 regressed (Adobe FY15-16 operating-income change;
+Verizon capital intensity).
+
+Reverted because it isn't a strict improvement and the pass@5 dip is
+real. Likely explanation: `bge-reranker-v2-m3` was trained with substantial
+markdown / structured-text exposure, so it's not as confused by raw
+`| col | col |` syntax as the literature predicts. The bigger wins from
+table linearization in published benchmarks were on dense embedders
+(which we already do) and on smaller / older cross-encoders. Worth
+revisiting only if we swap to a different reranker (e.g. an LLM-based
+one) where markdown handling is uncertain.
 
 ## Why radius 1 alone wasn't enough — the per-block-context mechanism
 
@@ -165,7 +197,7 @@ Recurring numbers across Pinecone, Weaviate, LlamaIndex, Snowflake, Databricks d
 | Hybrid (dense + BM25) | yes | yes | ✓ |
 | Cross-encoder rerank | `bge-reranker-v2-m3` | yes | ✓ |
 | Table linearization (embedding) | yes | best practice | ✓ |
-| Table linearization (reranker) | **no** (raw markdown to cross-encoder) | yes | **gap** |
+| Table linearization (reranker) | no (raw markdown to cross-encoder) | yes (in lit.) | tested → reverted (Round 4) |
 | Contextual embedding | implemented, disabled | optional | reasonable |
 | Embedding model | `bge-small-en-v1.5` (33 M, 384-dim) | finance-tuned bge-base | **biggest unused lever** |
 
@@ -174,22 +206,14 @@ Recurring numbers across Pinecone, Weaviate, LlamaIndex, Snowflake, Databricks d
 Ordered by expected impact / cost ratio. The chunking-side gains are landed;
 the remaining levers are on the retrieval side.
 
-### 1. Linearize tables before reranking
-
-The cross-encoder currently scores raw markdown tables (`| col | col |`).
-One-line change in `reranker.py:rerank` — replace `r.text` with
-`strip_markdown_for_embedding(r.text)` in the pair construction. Reuses the
-existing utility. No re-ingestion. Targets the documented "8 of 17 pass@20
-failures are reranking issues" pattern (`RETRIEVAL_ANALYSIS.md` §3).
-
-### 2. Try `FinLang/finance-embeddings-investopedia`
+### 1. Try `FinLang/finance-embeddings-investopedia`
 
 Drop-in replacement for `bge-small-en-v1.5`. 768-dim instead of 384-dim, ~3×
 weights but CPU-feasible. Bump `DENSE_DIM` to 768, change
 `settings.embedding_model`, re-ingest. Expected lift: 15–20 % recall@10
 based on Snowflake / John Snow Labs benchmarks.
 
-### 3. Tune `expand_radius` further
+### 2. Tune `expand_radius` further
 
 `R=2` is the sweet spot for pass@5/@10 on this dataset, but `R=3` (7 children
 per window, ~14k chars) might lift @5 further at greater @20 cost.
@@ -213,10 +237,12 @@ Eval artifacts (gitignored, regeneratable):
 - `eval/results/a62c6e74702b_*` — sliding window post-bugfix
 - `eval/results/d0cd27e4d877_*` — pseudo-parents r=1
 - `eval/results/4f6901ae90a7_*` — pseudo-parents r=2 (canonical)
+- `eval/results/776d52dd47b0_*` — Round 4: linearized reranker (reverted)
 - `eval/results/baseline_failures.md`
 - `eval/results/sliding_window_comparison_v2.md`
 - `eval/results/pseudo_parents_r1_vs_baseline.md`
 - `eval/results/pseudo_parents_r2_vs_baseline.md`
+- `eval/results/linearized_reranker_vs_r2.md`
 
 Tooling: `scripts/compare_retrieval.py` — per-question diff between two runs.
 
