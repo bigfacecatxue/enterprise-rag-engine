@@ -7,7 +7,9 @@ class Settings(BaseSettings):
     qdrant_port: int = 6333
     log_level: str = "info"
 
-    # Embedding models
+    # Embedding models. Embedder auto-detects backend: FastEmbed for models
+    # in its supported list (e.g. BAAI/bge-*), sentence-transformers for
+    # HuggingFace finetunes (e.g. finance-tuned models if/when needed).
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     sparse_model: str = "Qdrant/bm25"
     rerank_model: str = "BAAI/bge-reranker-v2-m3"

@@ -14,6 +14,7 @@ hybrid + reranker stack, same eval harness.
 | `d0cd27e4d877` | Pseudo-parents radius 1 (vector-DB-native) | 67.33 | 76.67 | 81.33 |
 | `4f6901ae90a7` | **Pseudo-parents radius 2** (default) | **76.00** (+4.67) | **84.00** (+2.00) | 87.33 (−2.67) |
 | `776d52dd47b0` | Pseudo r=2 + linearized reranker input (reverted) | 73.33 (−2.67) | 84.00 (=) | 88.00 (+0.67) |
+| `defc656da46b` | Pseudo r=2 + FinLang 768-dim embedder (reverted) | 68.67 (−7.33) | 81.33 (−2.67) | 85.33 (−2.00) |
 
 **Verdict:** Pseudo-parents at radius 2 beats baseline at the production gate
 (pass@10) and at pass@5. The pass@20 dip (−2.67) is acceptable because the
@@ -118,6 +119,77 @@ table linearization in published benchmarks were on dense embedders
 revisiting only if we swap to a different reranker (e.g. an LLM-based
 one) where markdown handling is uncertain.
 
+### Round 5 — swap dense embedder to FinLang/finance-embeddings-investopedia (reverted)
+
+Field literature claims +15-20 % recall@10 on finance benchmarks for
+finance-tuned dense embedders, with the larger Fin-E5 (e5-mistral-7b)
+reportedly hitting +30 % on FinanceBench in the Snowflake benchmark.
+Fin-E5 itself is 7 B params (~14 GB FP16) — does not fit on this CPU-only
+machine. **`FinLang/finance-embeddings-investopedia`** is the practical
+drop-in: `bge-base-en-v1.5` finetune, 110 M params, 768-dim, peaks at
+1.0 GB RSS, batch-32 embed at 8 ms/text.
+
+Wired in via a new sentence-transformers fallback in `Embedder` (the
+backend auto-detects: FastEmbed for models in its supported list,
+sentence-transformers otherwise). `embedding_model` →
+`FinLang/finance-embeddings-investopedia`, `DENSE_DIM` → 768. Re-ingested
+all 84 PDFs (~6.5 hours; ST on CPU is ~3× slower than FastEmbed's ONNX
+runtime). Run `defc656da46b`.
+
+vs prior best (`4f6901ae90a7`, pseudo r=2 + bge-small):
+
+| Metric | bge-small | FinLang | Delta |
+|---|---|---|---|
+| pass@5  | 76.00 | 68.67 | **−7.33** |
+| pass@10 | 84.00 | 81.33 | **−2.67** |
+| pass@20 | 87.33 | 85.33 | **−2.00** |
+
+6 rescued / 10 regressed at pass@10. The rescue/regression split was
+*highly* informative — it splits cleanly by question type:
+
+**Rescued (all conceptual / narrative):**
+- 3M analyst question (broad framing)
+- AmEx geographies of operations (concept)
+- AmEx gross-margin drivers (narrative)
+- Block cash-flow question (concept)
+- Pfizer geographic revenue drop (narrative)
+- Ulta debt securities (concept)
+
+**Regressed (all specific numerical extraction):**
+- Adobe FY15→FY16 operating income, Coca-Cola FY2021 COGS%, Lockheed
+  2-year revenue CAGR, MGM total assets / interest coverage, Pfizer
+  10-K acquisitions list, Verizon capex/debt, Walmart FY income statement,
+  AmEx debt securities (numerical lookup form).
+
+**Root cause: domain mismatch.** From the model card:
+
+> "trained using our open-sourced finance dataset from
+> [https://huggingface.co/datasets/FinLang/investopedia-embedding-dataset](...)"
+
+FinLang is fine-tuned on **Investopedia educational content**, not SEC
+filings. Investopedia explains *concepts* in plain English ("what is a
+quick ratio?"). SEC 10-Ks are dense, table-heavy, legal-flavored, and
+FinanceBench questions overwhelmingly want specific numbers extracted
+from financial statements. The model improves at the former and degrades
+at the latter — net regression because FinanceBench skews numerical.
+
+The literature's "+15-20 %" claim was on FinMTEB / finance-concept
+benchmarks, not FinanceBench. The Snowflake +30 % was on Fin-E5
+specifically (mistral-7b, trained on a synthesized SEC corpus) — not on
+this Investopedia finetune.
+
+Reverted. Code revert is small (config + DENSE_DIM + test fixtures);
+the sentence-transformers fallback in `Embedder` is kept since it's
+clean infrastructure and enables future model swaps without further
+plumbing. Re-ingested with bge-small to restore the canonical state.
+
+**Implication:** there is no obvious CPU-feasible finance-tuned dense
+embedder *trained on filings* available right now. Real options to
+unlock this lever require either (a) GPU/cloud to run Fin-E5, or
+(b) a finance bge variant trained on actual 10-K data (none surveyed
+to date). Until then, `bge-small-en-v1.5` is the best CPU choice for
+this dataset.
+
 ## Why radius 1 alone wasn't enough — the per-block-context mechanism
 
 Hard-won understanding from Rounds 1 and 2:
@@ -199,19 +271,24 @@ Recurring numbers across Pinecone, Weaviate, LlamaIndex, Snowflake, Databricks d
 | Table linearization (embedding) | yes | best practice | ✓ |
 | Table linearization (reranker) | no (raw markdown to cross-encoder) | yes (in lit.) | tested → reverted (Round 4) |
 | Contextual embedding | implemented, disabled | optional | reasonable |
-| Embedding model | `bge-small-en-v1.5` (33 M, 384-dim) | finance-tuned bge-base | **biggest unused lever** |
+| Embedding model | `bge-small-en-v1.5` (33 M, 384-dim) | finance-tuned filings-trained model | tested FinLang Investopedia → reverted (Round 5); only Fin-E5-class models trained on filings would help, and they need a GPU |
 
 ## Recommendations (next steps)
 
-Ordered by expected impact / cost ratio. The chunking-side gains are landed;
-the remaining levers are on the retrieval side.
+The chunking-side gains are landed (pseudo-parents r=2). The
+single-machine retrieval-side levers we tested (linearized reranker
+input, FinLang embedder) both regressed and were reverted. Remaining
+options, in order of expected impact:
 
-### 1. Try `FinLang/finance-embeddings-investopedia`
+### 1. Run Fin-E5 (or another filings-trained embedder) on a GPU
 
-Drop-in replacement for `bge-small-en-v1.5`. 768-dim instead of 384-dim, ~3×
-weights but CPU-feasible. Bump `DENSE_DIM` to 768, change
-`settings.embedding_model`, re-ingest. Expected lift: 15–20 % recall@10
-based on Snowflake / John Snow Labs benchmarks.
+Fin-E5 is the only published embedder with a confirmed +30 % FinanceBench
+recall@10 lift. Requires ~14 GB FP16, so a small cloud GPU (e.g. one
+T4/A10) plus a one-off batch ingest. The sentence-transformers fallback
+already in `Embedder` would handle this with no code changes — just
+swap `embedding_model` and re-ingest from the GPU machine, then point
+the prod query path at the resulting collection. Biggest expected win;
+biggest infra step.
 
 ### 2. Tune `expand_radius` further
 
@@ -219,17 +296,26 @@ based on Snowflake / John Snow Labs benchmarks.
 per window, ~14k chars) might lift @5 further at greater @20 cost.
 Trivial to test: `EXPAND_RADIUS=3 python -m rag_engine.eval.runner ...`.
 
+### 3. Revisit reranker once we change the reranker
+
+Round 4 showed `bge-reranker-v2-m3` handles raw markdown tables well
+enough that linearization didn't help. If the cross-encoder ever changes
+(e.g. to an LLM-based reranker), retest table linearization at the same
+time — different rerankers have different markdown tolerance.
+
 ## Files
 
-Code (all current with pseudo-parents + radius 2 default):
-- `src/rag_engine/config.py` — `expand_radius: int = 2`
+Code (all current with pseudo-parents + radius 2 + bge-small):
+- `src/rag_engine/config.py` — `expand_radius: int = 2`, `embedding_model = "BAAI/bge-small-en-v1.5"`
 - `src/rag_engine/ingestion/chunker.py` — children-only emission with `sequence_index`
 - `src/rag_engine/ingestion/pipeline.py` — payload indexes on `document_id` + `sequence_index`
+- `src/rag_engine/ingestion/embedder.py` — auto-detects FastEmbed vs sentence-transformers backend (kept after Round 5 revert; enables future model swaps without further plumbing)
 - `src/rag_engine/retrieval/search.py` — `expand_to_neighbours(client, ..., radius=None)`
 - `src/rag_engine/models/schemas.py` — `sequence_index: int` on `ChunkMetadata`
 
 Tests (`tests/`): `test_chunker.py`, `test_pipeline.py`, `test_search.py`,
-`test_engine.py`, `test_eval_runner.py`, `test_expander.py` — 187 passing.
+`test_engine.py`, `test_eval_runner.py`, `test_expander.py`,
+`test_embedder.py` — 188 passing.
 
 Eval artifacts (gitignored, regeneratable):
 - `eval/results/47a36e22f0a8_*` — baseline
@@ -238,11 +324,13 @@ Eval artifacts (gitignored, regeneratable):
 - `eval/results/d0cd27e4d877_*` — pseudo-parents r=1
 - `eval/results/4f6901ae90a7_*` — pseudo-parents r=2 (canonical)
 - `eval/results/776d52dd47b0_*` — Round 4: linearized reranker (reverted)
+- `eval/results/defc656da46b_*` — Round 5: FinLang embedder (reverted)
 - `eval/results/baseline_failures.md`
 - `eval/results/sliding_window_comparison_v2.md`
 - `eval/results/pseudo_parents_r1_vs_baseline.md`
 - `eval/results/pseudo_parents_r2_vs_baseline.md`
 - `eval/results/linearized_reranker_vs_r2.md`
+- `eval/results/finlang_vs_r2.md`
 
 Tooling: `scripts/compare_retrieval.py` — per-question diff between two runs.
 

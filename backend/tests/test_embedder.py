@@ -84,23 +84,58 @@ def test_embed_query_sparse_returns_dict(mock_embedder):
 
 
 @patch("rag_engine.ingestion.embedder.settings")
-def test_embedder_lazy_loads_dense(mock_settings):
-    """Dense model should not be loaded until first use."""
-    mock_settings.embedding_model = "test-model"
+def test_embedder_lazy_loads_dense_via_fastembed(mock_settings):
+    """Models in FastEmbed's supported list should use the FastEmbed backend."""
+    mock_settings.embedding_model = "BAAI/bge-small-en-v1.5"
     mock_settings.sparse_model = "test-sparse"
 
     from rag_engine.ingestion.embedder import Embedder
 
-    embedder = Embedder(dense_model="test-model", sparse_model="test-sparse")
-    assert embedder._dense_model is None  # Not loaded yet
+    embedder = Embedder(
+        dense_model="BAAI/bge-small-en-v1.5", sparse_model="test-sparse",
+    )
+    assert embedder._dense_model is None
 
-    mock_instance = MagicMock()
-    mock_instance.embed.return_value = iter([np.array([0.1] * 384)])
+    fake_te_class = MagicMock()
+    fake_te_class.list_supported_models.return_value = [
+        {"model": "BAAI/bge-small-en-v1.5", "dim": 384},
+    ]
+    fake_instance = MagicMock()
+    fake_instance.embed.return_value = iter([np.array([0.1] * 384)])
+    fake_te_class.return_value = fake_instance
 
-    with patch("fastembed.TextEmbedding", return_value=mock_instance) as mock_te:
+    with patch("fastembed.TextEmbedding", fake_te_class):
         embedder._load_dense()
-        assert embedder._dense_model is not None
-        mock_te.assert_called_once_with(model_name="test-model")
+        assert embedder._dense_model is fake_instance
+        assert embedder._dense_backend == "fastembed"
+        fake_te_class.assert_called_once_with(model_name="BAAI/bge-small-en-v1.5")
+
+
+@patch("rag_engine.ingestion.embedder.settings")
+def test_embedder_falls_back_to_sentence_transformers_for_unknown_model(
+    mock_settings,
+):
+    """Models outside FastEmbed's supported list (e.g. finance-tuned HF
+    models) should load via sentence-transformers."""
+    mock_settings.embedding_model = "FinLang/finance-embeddings-investopedia"
+    mock_settings.sparse_model = "test-sparse"
+
+    from rag_engine.ingestion.embedder import Embedder
+
+    embedder = Embedder(
+        dense_model="FinLang/finance-embeddings-investopedia",
+        sparse_model="test-sparse",
+    )
+    assert embedder._dense_model is None
+
+    mock_st_instance = MagicMock()
+    with patch(
+        "sentence_transformers.SentenceTransformer", return_value=mock_st_instance,
+    ) as mock_st:
+        embedder._load_dense()
+        assert embedder._dense_model is mock_st_instance
+        assert embedder._dense_backend == "st"
+        mock_st.assert_called_once_with("FinLang/finance-embeddings-investopedia")
 
 
 @patch("rag_engine.ingestion.embedder.settings")

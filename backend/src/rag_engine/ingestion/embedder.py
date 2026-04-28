@@ -34,7 +34,13 @@ def strip_markdown_for_embedding(text: str) -> str:
 
 
 class Embedder:
-    """Wraps FastEmbed for dense and sparse embeddings. Lazy-loads models."""
+    """Dense + sparse embeddings.
+
+    Dense backend auto-detects: FastEmbed if the model is in its supported
+    list (e.g. BAAI/bge-*), otherwise falls back to sentence-transformers
+    (e.g. finance-tuned models like FinLang/finance-embeddings-investopedia).
+    Sparse always uses FastEmbed (BM25). All models lazy-load.
+    """
 
     def __init__(
         self,
@@ -44,13 +50,23 @@ class Embedder:
         self._dense_model_name = dense_model or settings.embedding_model
         self._sparse_model_name = sparse_model or settings.sparse_model
         self._dense_model: object | None = None
+        self._dense_backend: str = ""  # "fastembed" or "st"
         self._sparse_model: object | None = None
 
     def _load_dense(self) -> None:
-        if self._dense_model is None:
-            from fastembed import TextEmbedding
+        if self._dense_model is not None:
+            return
+        from fastembed import TextEmbedding
 
+        supported = {m["model"] for m in TextEmbedding.list_supported_models()}
+        if self._dense_model_name in supported:
             self._dense_model = TextEmbedding(model_name=self._dense_model_name)
+            self._dense_backend = "fastembed"
+        else:
+            from sentence_transformers import SentenceTransformer
+
+            self._dense_model = SentenceTransformer(self._dense_model_name)
+            self._dense_backend = "st"
 
     def _load_sparse(self) -> None:
         if self._sparse_model is None:
@@ -61,8 +77,15 @@ class Embedder:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts using the dense model."""
         self._load_dense()
-        embeddings = list(self._dense_model.embed(texts))  # type: ignore[union-attr]
-        return [e.tolist() if isinstance(e, np.ndarray) else list(e) for e in embeddings]
+        if self._dense_backend == "fastembed":
+            embeddings = list(self._dense_model.embed(texts))  # type: ignore[union-attr]
+            return [
+                e.tolist() if isinstance(e, np.ndarray) else list(e) for e in embeddings
+            ]
+        embs = self._dense_model.encode(  # type: ignore[union-attr]
+            texts, normalize_embeddings=True, show_progress_bar=False,
+        )
+        return embs.tolist()
 
     def embed_sparse(self, texts: list[str]) -> list[dict]:
         """Embed a batch of texts using the sparse model.
@@ -82,9 +105,14 @@ class Embedder:
     def embed_query(self, text: str) -> list[float]:
         """Embed a single query using the dense model."""
         self._load_dense()
-        embeddings = list(self._dense_model.query_embed(text))  # type: ignore[union-attr]
-        e = embeddings[0]
-        return e.tolist() if isinstance(e, np.ndarray) else list(e)
+        if self._dense_backend == "fastembed":
+            embeddings = list(self._dense_model.query_embed(text))  # type: ignore[union-attr]
+            e = embeddings[0]
+            return e.tolist() if isinstance(e, np.ndarray) else list(e)
+        emb = self._dense_model.encode(  # type: ignore[union-attr]
+            text, normalize_embeddings=True, show_progress_bar=False,
+        )
+        return emb.tolist()
 
     def embed_query_sparse(self, text: str) -> dict:
         """Embed a single query using the sparse model."""
