@@ -61,6 +61,27 @@ async def ensure_collection(
     )
 
 
+async def delete_document(
+    client: AsyncQdrantClient,
+    collection_name: str,
+    document_id: str,
+) -> None:
+    """Delete every point belonging to `document_id` from the collection."""
+    await client.delete(
+        collection_name=collection_name,
+        points_selector=models.FilterSelector(
+            filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchValue(value=document_id),
+                    )
+                ]
+            )
+        ),
+    )
+
+
 async def ingest_pdf(
     client: AsyncQdrantClient,
     file_path: str,
@@ -106,6 +127,13 @@ async def ingest_pdf(
     )
 
     logger.info("Created %d chunks", len(chunks))
+
+    # Drop any points from a previous ingestion of this document. Chunk IDs
+    # are content-derived, so an edited PDF would otherwise leave orphaned
+    # chunks behind, and neighbour expansion would stitch stale and fresh
+    # sequence indexes together. Done after parsing/chunking succeed so a
+    # failed parse never wipes existing data.
+    await delete_document(client, collection, document_id)
 
     if not chunks:
         return document_id, 0
