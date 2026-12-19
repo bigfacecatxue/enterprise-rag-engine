@@ -8,8 +8,11 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rag_engine.config import settings
 from rag_engine.eval.metrics import MetricEvaluator, evidence_found
@@ -17,11 +20,20 @@ from rag_engine.eval.models import (
     EvalResult,
     EvalRunSummary,
     FinanceBenchItem,
+    MetricScores,
     ParsingResult,
     RAGOutput,
     RetrievalResult,
     StageReport,
 )
+from rag_engine.llm.claude_code import ClaudeCodeClient, UsageLimitError
+
+if TYPE_CHECKING:
+    from rag_engine.ingestion.embedder import Embedder
+    from rag_engine.llm.generator import AnswerGenerator
+    from rag_engine.models.schemas import SearchResult
+    from rag_engine.retrieval.expander import QueryExpander
+    from rag_engine.retrieval.reranker import Reranker
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +47,42 @@ def load_dataset(path: str | Path) -> list[FinanceBenchItem]:
     """Load a FinanceBench JSON file."""
     data = json.loads(Path(path).read_text())
     return [FinanceBenchItem(**item) for item in data]
+
+
+def _mean(values: Iterable[float | None]) -> float | None:
+    """Average of the scores that exist; None if there are none."""
+    present = [v for v in values if v is not None]
+    return sum(present) / len(present) if present else None
+
+
+# The pipeline checks for a key before it uses its client. With a client
+# injected, the key itself is never sent anywhere.
+_NO_API_KEY = "unused-eval-runs-on-subscription"
+
+
+def _llm_client() -> ClaudeCodeClient:
+    return ClaudeCodeClient(cache_dir=settings.eval_llm_cache_dir)
+
+
+def _eval_generator() -> AnswerGenerator:
+    from rag_engine.llm.generator import AnswerGenerator
+
+    return AnswerGenerator(client=_llm_client(), api_key=_NO_API_KEY, raise_on_error=True)
+
+
+def _eval_expander() -> QueryExpander:
+    from rag_engine.retrieval.expander import QueryExpander
+
+    return QueryExpander(client=_llm_client(), api_key=_NO_API_KEY, raise_on_error=True)
+
+
+@lru_cache(maxsize=1)
+def _retrieval_models() -> tuple[Embedder, Reranker]:
+    """Load the embedder and reranker once per run, not once per question."""
+    from rag_engine.ingestion.embedder import Embedder
+    from rag_engine.retrieval.reranker import Reranker
+
+    return Embedder(), Reranker()
 
 
 # --- Stage 1: Parsing ---
@@ -163,10 +211,6 @@ async def run_retrieval_stage(
     """
     from qdrant_client import AsyncQdrantClient
 
-    from rag_engine.ingestion.embedder import Embedder
-    from rag_engine.retrieval.expander import QueryExpander
-    from rag_engine.retrieval.reranker import Reranker
-
     # Filter to questions that passed parsing (index-based)
     if parsing_results is not None:
         passed_indices = {i for i, r in enumerate(parsing_results) if r.found}
@@ -176,9 +220,8 @@ async def run_retrieval_stage(
         logger.warning("No questions passed parsing gate — skipping retrieval")
         return [], StageReport(stage="retrieval", gate_passed=False)
 
-    embedder = Embedder()
-    reranker = Reranker()
-    expander = QueryExpander()
+    embedder, reranker = _retrieval_models()
+    expander = _eval_expander()
     client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
 
     results: list[RetrievalResult] = []
@@ -199,21 +242,29 @@ async def run_retrieval_stage(
                         item, client, embedder, reranker, expander
                     )
                     results.append(result)
-                except Exception:
-                    logger.exception(
-                        "Retrieval failed for %s", item.question_id
+                except UsageLimitError:
+                    raise
+                except Exception as exc:
+                    logger.exception("Retrieval failed for %s", item.question_id)
+                    results.append(
+                        RetrievalResult(question_id=item.question_id, error=repr(exc))
                     )
-                    results.append(RetrievalResult(question_id=item.question_id))
     finally:
         await client.close()
 
-    # Build report
-    total = len(results)
-    pass_5 = sum(1 for r in results if r.pass_at_5)
-    pass_10 = sum(1 for r in results if r.pass_at_10)
-    pass_20 = sum(1 for r in results if r.pass_at_20)
-
-    pass_10_rate = pass_10 / total if total else 0.0
+    # Build report. Questions where retrieval crashed are reported as errors
+    # and left out of the rates, so they don't look like misses.
+    scored = [r for r in results if not r.error]
+    total = len(scored)
+    rates = {
+        f"{check}_at_{k}": round(
+            sum(getattr(r, f"{check}_at_{k}") for r in scored) / total if total else 0.0, 4
+        )
+        for check in ("pass", "source", "page")
+        for k in (5, 10, 20)
+    }
+    pass_10 = sum(r.pass_at_10 for r in scored)
+    pass_10_rate = rates["pass_at_10"]
     gate_passed = pass_10_rate >= RETRIEVAL_GATE_THRESHOLD
 
     report = StageReport(
@@ -221,11 +272,7 @@ async def run_retrieval_stage(
         total_questions=total,
         passed=pass_10,
         failed=total - pass_10,
-        metric_averages={
-            "pass_at_5": round(pass_5 / total if total else 0.0, 4),
-            "pass_at_10": round(pass_10_rate, 4),
-            "pass_at_20": round(pass_20 / total if total else 0.0, 4),
-        },
+        metric_averages={**rates, "errors": len(results) - total},
         gate_passed=gate_passed,
         gate_threshold=RETRIEVAL_GATE_THRESHOLD,
         gate_value=round(pass_10_rate, 4),
@@ -271,22 +318,33 @@ async def _retrieve_and_check(
         collection_name=settings.collection_name,
         results=reranked,
     )
-    chunks = [s.text for s in reranked]
 
-    def _chunk_contains_evidence(chunk_texts: list[str]) -> bool:
+    def contains_evidence(sources: list[SearchResult]) -> bool:
         if not item.evidence_text:
             return True
-        # Check concatenated chunks — evidence often spans multiple 512-char chunks
-        combined = " ".join(chunk_texts)
-        found, _score = evidence_found(combined, item.evidence_text)
-        return found
+        # Check concatenated chunks: evidence often spans several of them
+        return evidence_found(" ".join(s.text for s in sources), item.evidence_text)[0]
+
+    def covers_evidence_page(sources: list[SearchResult]) -> bool:
+        pages = {
+            p for s in sources for p in (s.metadata.page_numbers or [s.metadata.page_number])
+        }
+        return not pages.isdisjoint(item.evidence_pages)
+
+    checks: dict[str, bool] = {}
+    for k in (5, 10, 20):
+        top = reranked[:k]
+        from_source = [
+            s for s in top if Path(str(s.metadata.source_file)).name == item.source_doc
+        ]
+        checks[f"pass_at_{k}"] = contains_evidence(top)
+        checks[f"source_at_{k}"] = contains_evidence(from_source)
+        checks[f"page_at_{k}"] = covers_evidence_page(from_source)
 
     return RetrievalResult(
         question_id=item.question_id,
-        pass_at_5=_chunk_contains_evidence(chunks[:5]),
-        pass_at_10=_chunk_contains_evidence(chunks[:10]),
-        pass_at_20=_chunk_contains_evidence(chunks[:20]),
-        retrieved_chunks=chunks[:5],  # Store top 5 for inspection
+        retrieved_chunks=[s.text for s in reranked[:5]],  # for inspection and reuse
+        **checks,
     )
 
 
@@ -332,12 +390,9 @@ async def run_generation_stage(
         logger.warning("No questions passed retrieval gate — skipping generation")
         return [], StageReport(stage="generation", gate_passed=False)
 
-    from rag_engine.ingestion.embedder import Embedder
-
     conc = concurrency or settings.eval_concurrency
     semaphore = asyncio.Semaphore(conc)
     evaluator = MetricEvaluator()
-    embedder = Embedder()
 
     # Build index map for cached chunks lookup
     all_items_map: dict[int, FinanceBenchItem] = {}
@@ -355,33 +410,53 @@ async def run_generation_stage(
                 -1,
             ) if cached_chunks_by_idx else -1
 
-            if item_idx >= 0 and item_idx in cached_chunks_by_idx:
-                rag_output = await run_rag_pipeline_cached(
-                    item, cached_chunks_by_idx[item_idx]
+            try:
+                if item_idx >= 0 and item_idx in cached_chunks_by_idx:
+                    rag_output = await run_rag_pipeline_cached(
+                        item, cached_chunks_by_idx[item_idx]
+                    )
+                else:
+                    rag_output = await run_rag_pipeline(item)
+            except UsageLimitError:
+                raise
+            except Exception as exc:
+                logger.exception("Pipeline failed for %s", item.question_id)
+                return EvalResult(
+                    question_id=item.question_id,
+                    question=item.question,
+                    ground_truth_answer=item.answer,
+                    generated_answer="",
+                    metrics=MetricScores(errors={"pipeline": repr(exc)}),
                 )
-            else:
-                rag_output = await run_rag_pipeline(item)
-            return evaluate_single(item, rag_output, evaluator, embedder)
+            # The judge blocks on a subprocess; keep the event loop free.
+            return await asyncio.to_thread(evaluate_single, item, rag_output, evaluator)
 
-    tasks = [process(item) for item in items]
-    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    eval_results: list[EvalResult] = []
-    for r in raw_results:
-        if isinstance(r, EvalResult):
-            eval_results.append(r)
-        else:
-            logger.error("Generation eval failed: %s", r)
+    # A usage limit propagates and ends the run. Finished calls are cached, so
+    # rerunning the same command picks up where this one stopped.
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(process(item)) for item in items]
+    eval_results = [t.result() for t in tasks]
 
     # Build report
     n = len(eval_results)
-    avg_faith = sum(r.metrics.faithfulness for r in eval_results) / n if n else 0.0
-    avg_rel = sum(r.metrics.answer_relevancy for r in eval_results) / n if n else 0.0
+    metrics = [r.metrics for r in eval_results]
+    verdicts = [m.correctness for m in metrics if m.correctness is not None]
+    averages: dict[str, float] = {
+        f"{v}_rate": round(verdicts.count(v) / len(verdicts), 4)
+        for v in ("correct", "incorrect", "refusal")
+        if verdicts
+    }
+    for name in ("faithfulness", "answer_relevancy", "context_precision", "context_recall"):
+        avg = _mean(getattr(m, name) for m in metrics)
+        if avg is not None:
+            averages[f"avg_{name}"] = round(avg, 4)
+    averages["errors"] = sum(bool(m.errors) for m in metrics)
 
+    avg_faith = _mean(m.faithfulness for m in metrics) or 0.0
     gate_passed = avg_faith >= GENERATION_GATE_THRESHOLD
     passed_count = sum(
         1 for r in eval_results
-        if r.metrics.faithfulness >= GENERATION_GATE_THRESHOLD
+        if (r.metrics.faithfulness or 0.0) >= GENERATION_GATE_THRESHOLD
     )
 
     report = StageReport(
@@ -389,10 +464,7 @@ async def run_generation_stage(
         total_questions=n,
         passed=passed_count,
         failed=n - passed_count,
-        metric_averages={
-            "avg_faithfulness": round(avg_faith, 4),
-            "avg_answer_relevancy": round(avg_rel, 4),
-        },
+        metric_averages=averages,
         gate_passed=gate_passed,
         gate_threshold=GENERATION_GATE_THRESHOLD,
         gate_value=round(avg_faith, 4),
@@ -405,11 +477,9 @@ async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
     """Run a single question through the RAG pipeline."""
     from qdrant_client import AsyncQdrantClient
 
-    from rag_engine.ingestion.embedder import Embedder
-    from rag_engine.llm.generator import AnswerGenerator
     from rag_engine.retrieval.engine import retrieve
-    from rag_engine.retrieval.reranker import Reranker
 
+    embedder, reranker = _retrieval_models()
     client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
 
     try:
@@ -418,9 +488,10 @@ async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
             client=client,
             query=item.question,
             company_name=item.company,
-            embedder=Embedder(),
-            reranker=Reranker(),
-            generator=AnswerGenerator(),
+            embedder=embedder,
+            reranker=reranker,
+            generator=_eval_generator(),
+            expander=_eval_expander(),
         )
         elapsed_ms = (time.perf_counter() - start) * 1000
 
@@ -441,7 +512,6 @@ async def run_rag_pipeline_cached(
     cached_chunks: list[str],
 ) -> RAGOutput:
     """Generate an answer using cached retrieval chunks (no embed/search/rerank)."""
-    from rag_engine.llm.generator import AnswerGenerator
     from rag_engine.models.schemas import ChunkMetadata, SearchResult
 
     sources = [
@@ -459,7 +529,7 @@ async def run_rag_pipeline_cached(
         for i, text in enumerate(cached_chunks)
     ]
 
-    generator = AnswerGenerator()
+    generator = _eval_generator()
     start = time.perf_counter()
     answer = await generator.generate(query=item.question, sources=sources)
     elapsed_ms = (time.perf_counter() - start) * 1000
@@ -478,7 +548,6 @@ def evaluate_single(
     item: FinanceBenchItem,
     rag_output: RAGOutput,
     evaluator: MetricEvaluator,
-    embedder: object | None = None,
 ) -> EvalResult:
     """Evaluate a single RAG output against ground truth."""
     metrics = evaluator.evaluate(
@@ -486,7 +555,6 @@ def evaluate_single(
         answer=rag_output.generated_answer,
         contexts=rag_output.retrieved_contexts,
         ground_truth=item.answer,
-        embedder=embedder,
     )
 
     return EvalResult(
@@ -607,20 +675,19 @@ async def run_eval(
         _print_stage_report(generation_report)
 
     # Build summary
-    n = len(eval_results)
-    avg_faith = sum(r.metrics.faithfulness for r in eval_results) / n if n else 0.0
-    avg_rel = sum(r.metrics.answer_relevancy for r in eval_results) / n if n else 0.0
-    avg_prec = sum(r.metrics.context_precision for r in eval_results) / n if n else 0.0
-    avg_rec = sum(r.metrics.context_recall for r in eval_results) / n if n else 0.0
+    metrics = [r.metrics for r in eval_results]
 
     summary = EvalRunSummary(
         run_id=run_id,
         timestamp=datetime.now(tz=UTC).isoformat(),
         total_questions=len(items),
-        avg_faithfulness=avg_faith,
-        avg_answer_relevancy=avg_rel,
-        avg_context_precision=avg_prec,
-        avg_context_recall=avg_rec,
+        accuracy=_mean(
+            float(m.correctness == "correct") for m in metrics if m.correctness is not None
+        ),
+        avg_faithfulness=_mean(m.faithfulness for m in metrics),
+        avg_answer_relevancy=_mean(m.answer_relevancy for m in metrics),
+        avg_context_precision=_mean(m.context_precision for m in metrics),
+        avg_context_recall=_mean(m.context_recall for m in metrics),
         results=eval_results,
         stage_reports=stage_reports,
         config={
@@ -629,6 +696,11 @@ async def run_eval(
             "stage": stage,
             "batch_size": batch_size,
             "eval_model": settings.eval_model,
+            "llm_model": settings.llm_model,
+            "query_expansion_enabled": settings.query_expansion_enabled,
+            "expand_radius": settings.expand_radius,
+            "embedding_model": settings.embedding_model,
+            "rerank_model": settings.rerank_model,
         },
     )
 
@@ -696,15 +768,23 @@ def main() -> None:
         )
         return
 
-    asyncio.run(run_eval(
-        dataset_path=dataset_path,
-        results_dir=args.results_dir,
-        max_questions=args.max_questions,
-        stage=args.stage,
-        batch_size=args.batch_size,
-        concurrency=args.concurrency,
-        retrieval_cache=args.retrieval_cache,
-    ))
+    try:
+        asyncio.run(run_eval(
+            dataset_path=dataset_path,
+            results_dir=args.results_dir,
+            max_questions=args.max_questions,
+            stage=args.stage,
+            batch_size=args.batch_size,
+            concurrency=args.concurrency,
+            retrieval_cache=args.retrieval_cache,
+        ))
+    except* UsageLimitError as group:
+        logger.error(
+            "Claude usage limit reached: %s\nFinished calls are cached. Rerun the "
+            "same command after the limit resets to continue.",
+            group.exceptions[0],
+        )
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

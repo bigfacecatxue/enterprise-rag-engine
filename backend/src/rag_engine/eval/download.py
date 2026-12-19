@@ -15,6 +15,22 @@ FINANCEBENCH_PDF_BASE_URL = (
 )
 
 
+def row_to_item(row: dict) -> dict:
+    """Convert a HuggingFace FinanceBench row to our FinanceBenchItem fields."""
+    evidence = row["evidence"]
+    return {
+        "question_id": row["financebench_id"],
+        "question": row["question"],
+        "answer": row["answer"],
+        "evidence_text": "\n\n".join(e["evidence_text"] for e in evidence),
+        # The dataset counts PDF pages from 0; our chunks count from 1.
+        "evidence_pages": sorted({e["evidence_page_num"] + 1 for e in evidence}),
+        "company": row["company"],
+        "source_doc": row["doc_name"] + ".pdf",
+        "doc_type": row["doc_type"],
+    }
+
+
 def download_financebench(output_dir: str = "") -> Path:
     """Download FinanceBench from HuggingFace and save as a single JSON file.
 
@@ -30,36 +46,8 @@ def download_financebench(output_dir: str = "") -> Path:
     logger.info("Downloading FinanceBench dataset from HuggingFace...")
     ds = load_dataset("PatronusAI/financebench", split="train")
 
-    items = []
-    for row in ds:
-        # evidence_text may be a list of dicts with 'evidence_text' keys
-        raw_evidence = row.get("evidence_text", row.get("evidence", ""))
-        if isinstance(raw_evidence, list):
-            evidence_text = "\n\n".join(
-                e.get("evidence_text", "") for e in raw_evidence if isinstance(e, dict)
-            )
-        else:
-            evidence_text = str(raw_evidence) if raw_evidence else ""
-
-        # source_doc may be nested inside evidence entries
-        source_doc = row.get("doc_name", row.get("source_doc", ""))
-        if not source_doc and isinstance(raw_evidence, list) and raw_evidence:
-            source_doc = raw_evidence[0].get("doc_name", "")
-        # Ensure .pdf extension for matching downloaded files
-        if source_doc and not source_doc.endswith(".pdf"):
-            source_doc = source_doc + ".pdf"
-
-        items.append({
-            "question_id": row.get("question_id", row.get("id", "")),
-            "question": row.get("question", ""),
-            "answer": row.get("answer", ""),
-            "evidence_text": evidence_text,
-            "company": row.get("company", ""),
-            "source_doc": source_doc,
-            "doc_type": row.get("doc_type", row.get("filing_type", "")),
-        })
-
-    items.sort(key=lambda x: x["question_id"])
+    # Keep the dataset's own order: cached retrieval results are matched by index.
+    items = [row_to_item(row) for row in ds]
 
     dataset_path = out / "financebench.json"
     dataset_path.write_text(json.dumps(items, indent=2))

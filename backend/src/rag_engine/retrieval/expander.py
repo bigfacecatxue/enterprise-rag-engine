@@ -37,6 +37,7 @@ class QueryExpander:
         model: str = "",
         max_tokens: int = 0,
         enabled: bool | None = None,
+        raise_on_error: bool = False,
     ) -> None:
         self._client = client
         # Distinguish "not provided" (None → fall back to settings) from
@@ -45,6 +46,8 @@ class QueryExpander:
         self._model = model or settings.query_expansion_model
         self._max_tokens = max_tokens or settings.query_expansion_max_tokens
         self._enabled = enabled if enabled is not None else settings.query_expansion_enabled
+        # Evals set this: silently skipping expansion would skew the results.
+        self._raise_on_error = raise_on_error
 
     @property
     def client(self) -> Anthropic | None:
@@ -90,5 +93,7 @@ class QueryExpander:
             logger.debug("Query expanded: %r → %r", query, expanded)
             return expanded
         except Exception:
+            if self._raise_on_error:
+                raise
             logger.warning("Query expansion failed; using original query", exc_info=True)
             return query

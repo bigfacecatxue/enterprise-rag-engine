@@ -439,3 +439,79 @@ async def test_generation_stage_gate_failure():
     assert report.gate_passed is False
     assert report.gate_threshold == GENERATION_GATE_THRESHOLD
     assert report.gate_value < GENERATION_GATE_THRESHOLD
+
+
+@pytest.mark.asyncio
+async def test_generation_errors_are_reported_and_excluded_from_averages():
+    items = [FinanceBenchItem(question_id=q, question=q, answer="A") for q in ("q1", "q2")]
+
+    async def pipeline(item):
+        if item.question_id == "q2":
+            raise RuntimeError("qdrant down")
+        return RAGOutput(question_id="q1", question="q1", generated_answer="A")
+
+    with (
+        patch("rag_engine.eval.runner.run_rag_pipeline", side_effect=pipeline),
+        patch("rag_engine.eval.runner.MetricEvaluator") as evaluator,
+    ):
+        evaluator.return_value.evaluate.return_value = MetricScores(
+            correctness="correct", faithfulness=0.9
+        )
+        results, report = await run_generation_stage(items, concurrency=1)
+
+    assert len(results) == 2
+    assert "qdrant down" in results[1].metrics.errors["pipeline"]
+    assert report.metric_averages["correct_rate"] == 1.0
+    assert report.metric_averages["avg_faithfulness"] == 0.9
+    assert report.metric_averages["errors"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_file", "pages", "source_ok", "page_ok"),
+    [
+        ("data/pdfs/acme_2022.pdf", [4, 5], True, True),
+        ("data/pdfs/acme_2022.pdf", [9], True, False),
+        ("data/pdfs/acme_2021.pdf", [5], False, False),  # right words, wrong filing
+    ],
+)
+async def test_retrieval_checks_source_document_and_page(
+    source_file, pages, source_ok, page_ok
+):
+    from rag_engine.eval.runner import _retrieve_and_check
+    from rag_engine.models.schemas import ChunkMetadata, SearchResult
+
+    item = FinanceBenchItem(
+        question_id="q1", question="Revenue?", answer="$1B", evidence_text="Revenue was $1B",
+        evidence_pages=[5], source_doc="acme_2022.pdf",
+    )
+    hit = SearchResult(
+        chunk_id="c", text="Revenue was $1B", score=1.0,
+        metadata=ChunkMetadata(document_id="d", source_file=source_file, page_numbers=pages),
+    )
+    with (
+        patch("rag_engine.retrieval.search.hybrid_search", AsyncMock(return_value=[hit])),
+        patch("rag_engine.retrieval.search.expand_to_neighbours", AsyncMock(return_value=[hit])),
+    ):
+        reranker = MagicMock()
+        result = await _retrieve_and_check(item, MagicMock(), MagicMock(), reranker)
+
+    assert result.pass_at_5 is True
+    assert result.source_at_5 is source_ok
+    assert result.page_at_5 is page_ok
+
+
+def test_row_to_item_reads_id_and_one_indexed_pages():
+    from rag_engine.eval.download import row_to_item
+
+    item = row_to_item({
+        "financebench_id": "fb_1", "question": "Q", "answer": "A", "company": "ACME",
+        "doc_name": "ACME_2022_10K", "doc_type": "10k",
+        "evidence": [
+            {"evidence_text": "x", "evidence_page_num": 59},
+            {"evidence_text": "y", "evidence_page_num": 47},
+        ],
+    })
+    assert item["question_id"] == "fb_1"
+    assert item["evidence_pages"] == [48, 60]
+    assert item["source_doc"] == "ACME_2022_10K.pdf"

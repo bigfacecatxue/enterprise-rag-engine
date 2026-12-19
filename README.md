@@ -17,7 +17,7 @@ Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank (cross-
 | **Ingestion** | PDF → markdown parsing, table-aware parent/child chunking, dense (BGE) + sparse (BM25) embeddings |
 | **Retrieval** | Hybrid search with Reciprocal Rank Fusion, cross-encoder reranking, parent chunk expansion |
 | **Generation** | Claude-powered answer generation with source citations, streaming support |
-| **Evaluation** | RAGAS metrics (faithfulness, relevancy, precision, recall) using Claude as judge |
+| **Evaluation** | Evidence recall (text, source document, page), answer correctness, faithfulness, relevancy, precision and recall; Claude as judge, run on a Claude subscription via Claude Code |
 
 ## Prerequisites
 

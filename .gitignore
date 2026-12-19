@@ -37,6 +37,7 @@ eval/data/
 eval/results/
 backend/eval/data/
 backend/eval/results/
+backend/eval/llm_cache/
 
 # Parse cache
 .parse_cache/

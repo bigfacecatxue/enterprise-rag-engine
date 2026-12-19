@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -12,6 +14,7 @@ class FinanceBenchItem(BaseModel):
     question: str
     answer: str
     evidence_text: str = ""
+    evidence_pages: list[int] = Field(default_factory=list)  # 1-indexed
     company: str = ""
     source_doc: str = ""
     doc_type: str = ""
@@ -29,12 +32,20 @@ class RAGOutput(BaseModel):
 
 
 class MetricScores(BaseModel):
-    """Scores for the four RAGAS-style metrics (0.0 - 1.0)."""
+    """Judge scores for one answer.
 
-    faithfulness: float = 0.0
-    answer_relevancy: float = 0.0
-    context_precision: float = 0.0
-    context_recall: float = 0.0
+    None means "not scored", never "scored zero": either the metric does not
+    apply (a refusal makes no claims) or the judge failed, in which case
+    `errors` says why.
+    """
+
+    correctness: Literal["correct", "incorrect", "refusal"] | None = None
+    correctness_reason: str = ""
+    faithfulness: float | None = None
+    answer_relevancy: float | None = None
+    context_precision: float | None = None
+    context_recall: float | None = None
+    errors: dict[str, str] = Field(default_factory=dict)
 
 
 # --- Stage-level models ---
@@ -51,12 +62,24 @@ class ParsingResult(BaseModel):
 
 
 class RetrievalResult(BaseModel):
-    """Result of checking whether retrieval found the right chunks."""
+    """Result of checking whether retrieval found the right chunks.
+
+    pass_at_k:   evidence words appear in the top k, from any document
+    source_at_k: same check, counting only chunks from the evidence's document
+    page_at_k:   a top-k chunk covers a page the evidence is on
+    """
 
     question_id: str
     pass_at_5: bool = False
     pass_at_10: bool = False
     pass_at_20: bool = False
+    source_at_5: bool = False
+    source_at_10: bool = False
+    source_at_20: bool = False
+    page_at_5: bool = False
+    page_at_10: bool = False
+    page_at_20: bool = False
+    error: str = ""  # set when retrieval itself failed; excluded from rates
     retrieved_chunks: list[str] = Field(default_factory=list)
 
 
@@ -91,10 +114,11 @@ class EvalRunSummary(BaseModel):
     run_id: str
     timestamp: str
     total_questions: int
-    avg_faithfulness: float = 0.0
-    avg_answer_relevancy: float = 0.0
-    avg_context_precision: float = 0.0
-    avg_context_recall: float = 0.0
+    accuracy: float | None = None
+    avg_faithfulness: float | None = None
+    avg_answer_relevancy: float | None = None
+    avg_context_precision: float | None = None
+    avg_context_recall: float | None = None
     results: list[EvalResult] = Field(default_factory=list)
     stage_reports: list[StageReport] = Field(default_factory=list)
     config: dict = Field(default_factory=dict)

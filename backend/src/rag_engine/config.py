@@ -55,7 +55,10 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.0
 
     # Evaluation
-    eval_model: str = "claude-sonnet-4-6"
+    # All eval LLM calls run on the Claude subscription through Claude Code.
+    eval_model: str = "claude-sonnet-5-5"
+    eval_effort: str = "medium"
+    eval_llm_cache_dir: str = "eval/llm_cache"
     eval_data_path: str = "eval/data"
     eval_results_dir: str = "eval/results"
     eval_concurrency: int = 5
