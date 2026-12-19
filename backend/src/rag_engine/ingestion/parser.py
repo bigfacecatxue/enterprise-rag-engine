@@ -15,6 +15,9 @@ def generate_document_id(file_path: str, company_name: str = "") -> str:
 def parse_pdf(file_path: str) -> list[str]:
     """Parse a PDF file and return a list of markdown texts (one per page).
 
+    Blank pages are kept as empty strings so that list position always equals
+    the PDF page: page numbers are what citations point to.
+
     Uses pymupdf4llm to produce clean markdown with table formatting
     (| col | col | syntax). Works well for digitally-generated PDFs
     (SEC filings, reports).
@@ -22,9 +25,5 @@ def parse_pdf(file_path: str) -> list[str]:
     import pymupdf4llm
 
     pages = pymupdf4llm.to_markdown(file_path, page_chunks=True)
-    texts: list[str] = []
-    for page in pages:
-        text = page["text"]
-        if text and text.strip():
-            texts.append(text)
-    return texts
+    texts = [page["text"] or "" for page in pages]
+    return texts if any(t.strip() for t in texts) else []

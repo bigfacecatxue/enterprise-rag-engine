@@ -37,7 +37,7 @@ def format_context(sources: list[SearchResult]) -> str:
     blocks: list[str] = []
     for i, src in enumerate(sources, 1):
         meta = src.metadata
-        header = f"[{i}] (Source: {meta.source_file}, Page: {meta.page_number}"
+        header = f"[{i}] (Source: {meta.source_file}, Page: {meta.page_label}"
         if meta.company_name:
             header += f", Company: {meta.company_name}"
         header += ")"

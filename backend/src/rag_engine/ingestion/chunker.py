@@ -41,6 +41,11 @@ def _merge_pages(pages: list[str]) -> tuple[str, list[int]]:
     # whose text starts inside it.
     part_pages: list[list[tuple[int, int]]] = []
     for i, page in enumerate(pages):
+        if parts and not page.strip():
+            # A blank page holds no text, but must still count as a page. It
+            # starts where the previous text ends, so nothing maps to it.
+            part_pages[-1].append((len(parts[-1].rstrip()), i))
+            continue
         if parts:
             prev = parts[-1]
             prev_lines = prev.rstrip().split("\n")

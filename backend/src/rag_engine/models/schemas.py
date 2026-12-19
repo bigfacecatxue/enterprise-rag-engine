@@ -16,6 +16,8 @@ class ChunkMetadata(BaseModel):
     source_file: str
     company_name: str = ""
     page_number: int = 0
+    # Every page an expanded result covers (empty for a single chunk).
+    page_numbers: list[int] = Field(default_factory=list)
     chunk_type: str = "child"  # always "child" with pseudo-parents; kept for compat
     parent_id: str | None = None
     content_type: str = "text"  # "text", "table", or "mixed"
@@ -23,6 +25,13 @@ class ChunkMetadata(BaseModel):
     # to fetch neighbours via Qdrant range filter (vector-DB-native parent
     # expansion), so we don't store separate parent objects.
     sequence_index: int = 0
+
+    @property
+    def page_label(self) -> str:
+        """Pages to show in a citation: "59", or "58-60" for a wider span."""
+        pages = self.page_numbers or [self.page_number]
+        first, last = min(pages), max(pages)
+        return str(first) if first == last else f"{first}-{last}"
 
 
 class Chunk(BaseModel):

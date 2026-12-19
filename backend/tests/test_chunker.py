@@ -307,3 +307,20 @@ def test_page_number_for_table_ignores_prepended_context():
     table = [c for c in chunks if c.metadata.content_type == "table"][0]
     assert "Segment Results" in table.text  # context still embedded
     assert table.metadata.page_number == 2
+
+
+def test_blank_pages_do_not_shift_page_numbers():
+    chunks = create_chunks(
+        ["", "first text", "", "", "fifth text"], "d", "f.pdf",
+        child_chunk_size=12, child_chunk_overlap=0,
+    )
+    assert [(c.text, c.metadata.page_number) for c in chunks] == [
+        ("first text", 2), ("fifth text", 5),
+    ]
+
+
+def test_table_continues_across_a_blank_page():
+    head = "| Item | 2022 |\n|---|---|\n| Cash | 1 |"
+    chunks = create_chunks([head, "", "| Debt | 2 |", "closing text"], "d", "f.pdf")
+    assert [(c.metadata.content_type, c.metadata.page_number) for c in chunks][-1] == ("text", 4)
+    assert "Cash" in chunks[0].text and "Debt" in chunks[0].text

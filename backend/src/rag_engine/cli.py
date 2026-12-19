@@ -186,7 +186,7 @@ def _print_sources(sources: list) -> None:
         label = meta.source_file
         if meta.company_name:
             label += f" ({meta.company_name})"
-        print(f"  [{i}] {label}, p.{meta.page_number}")
+        print(f"  [{i}] {label}, p.{meta.page_label}")
     print()
 
 

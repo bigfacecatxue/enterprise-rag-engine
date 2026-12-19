@@ -190,6 +190,10 @@ async def expand_to_neighbours(
                     source_file=best.metadata.source_file,
                     company_name=best.metadata.company_name,
                     page_number=best.metadata.page_number,
+                    page_numbers=sorted({
+                        int((p.payload or {}).get("page_number", 0))
+                        for p in sorted_points
+                    }),
                     chunk_type="parent",
                     parent_id=None,
                     content_type=best.metadata.content_type,
