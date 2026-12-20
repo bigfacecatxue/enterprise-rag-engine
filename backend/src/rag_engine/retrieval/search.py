@@ -19,10 +19,13 @@ async def hybrid_search(
     sparse_vector: dict,
     top_k: int = 50,
     company_name: str = "",
+    filing_type: str = "",
+    fiscal_year: int = 0,
 ) -> list[SearchResult]:
     """Perform hybrid search using Qdrant's prefetch + RRF fusion.
 
-    Filters to child chunks only. Optional company_name filter.
+    Filters to child chunks only, and to the company, filing type and fiscal
+    year if given.
     """
     # Build filter conditions
     conditions: list[models.Condition] = [
@@ -31,13 +34,16 @@ async def hybrid_search(
             match=models.MatchValue(value="child"),
         ),
     ]
-    if company_name:
-        conditions.append(
-            models.FieldCondition(
-                key="company_name",
-                match=models.MatchValue(value=company_name),
-            )
-        )
+    filters = {
+        "company_name": company_name,
+        "filing_type": filing_type,
+        "fiscal_year": fiscal_year,
+    }
+    conditions += [
+        models.FieldCondition(key=key, match=models.MatchValue(value=value))
+        for key, value in filters.items()
+        if value
+    ]
 
     query_filter = models.Filter(must=conditions)
 
@@ -80,6 +86,8 @@ async def hybrid_search(
                     document_id=payload.get("document_id", ""),
                     source_file=payload.get("source_file", ""),
                     company_name=payload.get("company_name", ""),
+                    filing_type=payload.get("filing_type", ""),
+                    fiscal_year=payload.get("fiscal_year"),
                     page_number=payload.get("page_number", 0),
                     chunk_type=payload.get("chunk_type", "child"),
                     parent_id=payload.get("parent_id"),
@@ -188,20 +196,14 @@ async def expand_to_neighbours(
                 chunk_id=best.chunk_id,
                 text=merged_text or best.text,
                 score=best.score,
-                metadata=ChunkMetadata(
-                    document_id=best.metadata.document_id,
-                    source_file=best.metadata.source_file,
-                    company_name=best.metadata.company_name,
-                    page_number=best.metadata.page_number,
-                    page_numbers=sorted({
+                metadata=best.metadata.model_copy(update={
+                    "page_numbers": sorted({
                         int((p.payload or {}).get("page_number", 0))
                         for p in sorted_points
                     }),
-                    chunk_type="parent",
-                    parent_id=None,
-                    content_type=best.metadata.content_type,
-                    sequence_index=best.metadata.sequence_index,
-                ),
+                    "chunk_type": "parent",
+                    "parent_id": None,
+                }),
             ))
 
     expanded.sort(key=lambda x: x.score, reverse=True)

@@ -13,6 +13,7 @@ from bisect import bisect_right
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from rag_engine.ingestion.filing import detect_filing
 from rag_engine.models.schemas import Chunk, ChunkMetadata
 
 
@@ -256,6 +257,8 @@ def create_chunks(
     if not texts:
         return []
 
+    filing_type, fiscal_year = detect_filing(texts)
+
     # Merge cross-page tables (keeping page start offsets) and segment into
     # typed blocks that remember where they sit in the merged text.
     full_text, page_starts = _merge_pages(texts)
@@ -301,6 +304,8 @@ def create_chunks(
                 document_id=document_id,
                 source_file=source_file,
                 company_name=company_name,
+                filing_type=filing_type,
+                fiscal_year=fiscal_year,
                 page_number=page_num,
                 chunk_type="child",
                 parent_id=None,

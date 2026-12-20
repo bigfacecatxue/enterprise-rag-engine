@@ -22,6 +22,7 @@ from rag_engine.eval.runner import load_dataset
 from rag_engine.ingestion.cache import load_cached_texts
 from rag_engine.ingestion.chunker import create_chunks
 from rag_engine.ingestion.embedder import Embedder
+from rag_engine.ingestion.filing import detect_filing
 from rag_engine.ingestion.parser import generate_document_id
 from rag_engine.ingestion.pipeline import ensure_collection, ingest_pdf
 
@@ -52,12 +53,20 @@ async def main(collection: str) -> None:
                 child_chunk_size=settings.chunk_size,
                 child_chunk_overlap=settings.chunk_overlap,
             ))
-            stored = await client.count(collection, count_filter=models.Filter(must=[
+            this_doc = models.Filter(must=[
                 models.FieldCondition(
                     key="document_id", match=models.MatchValue(value=doc_id)
                 ),
-            ]))
+            ])
+            stored = await client.count(collection, count_filter=this_doc)
             if stored.count == expected:
+                # Collections made before these fields existed need no re-embedding.
+                filing_type, fiscal_year = detect_filing(cached)
+                await client.set_payload(
+                    collection,
+                    {"filing_type": filing_type, "fiscal_year": fiscal_year},
+                    points=this_doc,
+                )
                 print(f"[{n}/{len(companies)}] {doc}: already ingested", flush=True)
                 continue
 

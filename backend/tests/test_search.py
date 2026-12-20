@@ -243,3 +243,22 @@ async def test_expand_to_neighbours_empty_input():
     client = AsyncMock()
     expanded = await expand_to_neighbours(client, "test_col", [], radius=1)
     assert expanded == []
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_filters_by_filing_type_and_year():
+    client = AsyncMock()
+    client.query_points.return_value = MagicMock(points=[])
+    vectors = {"dense_vector": [0.1], "sparse_vector": {"indices": [1], "values": [1.0]}}
+
+    await hybrid_search(client, "c", **vectors, filing_type="10-K", fiscal_year=2022)
+    await hybrid_search(client, "c", **vectors)
+
+    used = [
+        {c.key: c.match.value for c in call.kwargs["prefetch"][0].filter.must}
+        for call in client.query_points.call_args_list
+    ]
+    assert used == [
+        {"chunk_type": "child", "filing_type": "10-K", "fiscal_year": 2022},
+        {"chunk_type": "child"},
+    ]

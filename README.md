@@ -132,6 +132,8 @@ You can also run the full FastAPI server:
 - `POST /query/stream` — Query with streaming SSE response
 - `GET /health` — Health check
 
+Queries can be limited with `company_name`, `filing_type` (e.g. `"10-K"`) and `fiscal_year` (the year the reporting period ends in). Type and year are read from each filing's first pages; documents ingested before this was added have neither, so these filters skip them.
+
 ## Configuration
 
 All settings can be overridden via environment variables or a `.env` file in `backend/`:

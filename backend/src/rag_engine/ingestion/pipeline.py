@@ -188,6 +188,8 @@ def _chunk_payload(chunk: Chunk) -> dict:
         "document_id": chunk.metadata.document_id,
         "source_file": chunk.metadata.source_file,
         "company_name": chunk.metadata.company_name,
+        "filing_type": chunk.metadata.filing_type,
+        "fiscal_year": chunk.metadata.fiscal_year,
         "page_number": chunk.metadata.page_number,
         "chunk_type": chunk.metadata.chunk_type,
         "parent_id": chunk.metadata.parent_id,
