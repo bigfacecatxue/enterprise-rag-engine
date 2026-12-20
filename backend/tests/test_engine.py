@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from rag_engine.models.schemas import ChunkMetadata, SearchResult
-from rag_engine.retrieval.engine import retrieve
+from rag_engine.retrieval.engine import rank_chunks, retrieve
 
 
 def _make_result(chunk_id: str, text: str) -> SearchResult:
@@ -98,3 +98,23 @@ async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expan
     assert response.answer == "No results found."
     assert response.sources == []
     mock_generator.generate.assert_called_once_with(query="Unknown?", sources=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+@patch("rag_engine.retrieval.engine.Reranker")
+@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
+async def test_reranker_runs_only_when_enabled(
+    mock_search, mock_reranker_cls, enabled, mock_embedder, mock_expander, monkeypatch
+):
+    monkeypatch.setattr("rag_engine.retrieval.engine.settings.rerank_enabled", enabled)
+    hits = [_make_result(f"c{i}", "t") for i in range(8)]
+    mock_search.return_value = hits
+    mock_reranker_cls.return_value.rerank.return_value = hits[::-1][:5]
+
+    ranked = await rank_chunks(
+        AsyncMock(), "Q?", embedder=mock_embedder, expander=mock_expander
+    )
+
+    assert mock_reranker_cls.called is enabled
+    assert ranked == (hits[::-1][:5] if enabled else hits[:5])

@@ -19,6 +19,14 @@ class Reranker:
 
             self._model = CrossEncoder(self._model_name)
 
+    def _score(self, pairs: list[tuple[str, str]]) -> list[float]:
+        """Relevance score for each (query, text) pair."""
+        self._load_model()
+        scores = self._model.predict(  # type: ignore[union-attr]
+            pairs, batch_size=settings.rerank_batch_size
+        )
+        return [float(s) for s in scores]
+
     def rerank(
         self,
         query: str,
@@ -32,17 +40,11 @@ class Reranker:
         if not results:
             return []
 
-        if len(results) <= top_n:
-            return results
-
-        self._load_model()
-
-        pairs = [(query, r.text) for r in results]
-        scores = self._model.predict(pairs)  # type: ignore[union-attr]
+        scores = self._score([(query, r.text) for r in results])
 
         # Pair results with reranker scores and sort descending
         scored = list(zip(results, scores, strict=True))
-        scored.sort(key=lambda x: float(x[1]), reverse=True)
+        scored.sort(key=lambda x: x[1], reverse=True)
 
         reranked = []
         for result, score in scored[:top_n]:
@@ -50,7 +52,7 @@ class Reranker:
                 SearchResult(
                     chunk_id=result.chunk_id,
                     text=result.text,
-                    score=float(score),
+                    score=score,
                     metadata=result.metadata,
                 )
             )

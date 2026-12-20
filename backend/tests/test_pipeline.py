@@ -11,24 +11,46 @@ async def test_ensure_collection_creates_when_missing():
     client = AsyncMock()
     client.get_collections.return_value = MagicMock(collections=[])
 
-    await ensure_collection(client, "test_collection")
+    await ensure_collection(client, "test_collection", 1024)
 
     client.create_collection.assert_called_once()
+    vectors = client.create_collection.call_args.kwargs["vectors_config"]
+    assert vectors["dense"].size == 1024
     call_kwargs = client.create_collection.call_args
     assert call_kwargs.kwargs["collection_name"] == "test_collection"
+
+
+def _client_with_collection(dense_dim: int) -> AsyncMock:
+    existing = MagicMock()
+    existing.name = "test_collection"
+    client = AsyncMock()
+    client.get_collections.return_value = MagicMock(collections=[existing])
+    info = MagicMock()
+    info.config.params.vectors = {"dense": MagicMock(size=dense_dim)}
+    client.get_collection.return_value = info
+    return client
 
 
 @pytest.mark.asyncio
 async def test_ensure_collection_skips_when_exists():
     """Should not create collection if it already exists."""
-    existing = MagicMock()
-    existing.name = "test_collection"
-    client = AsyncMock()
-    client.get_collections.return_value = MagicMock(collections=[existing])
+    client = _client_with_collection(1024)
 
-    await ensure_collection(client, "test_collection")
+    await ensure_collection(client, "test_collection", 1024)
 
     client.create_collection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ingest_into_collection_of_another_model_deletes_nothing(mock_embedder):
+    """The old chunks must survive if the new vectors can't be stored."""
+    mock_embedder.dense_dim = 1024
+    client = _client_with_collection(384)
+
+    with pytest.raises(ValueError, match="384-dimension"):
+        await ingest_pdf(client, "a.pdf", collection_name="test_collection", embedder=mock_embedder)
+
+    client.delete.assert_not_called()
 
 
 @pytest.mark.asyncio

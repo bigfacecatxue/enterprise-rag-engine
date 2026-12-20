@@ -7,12 +7,21 @@ class Settings(BaseSettings):
     qdrant_port: int = 6333
     log_level: str = "info"
 
-    # Embedding models. Embedder auto-detects backend: FastEmbed for models
+    # Embedding models. Embedder auto-detects backend: the Voyage API for
+    # "voyage-*" models (filing text leaves this machine), FastEmbed for models
     # in its supported list (e.g. BAAI/bge-*), sentence-transformers for
     # HuggingFace finetunes (e.g. finance-tuned models if/when needed).
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model: str = "voyage-4-large"
     sparse_model: str = "Qdrant/bm25"
+    # Off: on FinanceBench this reranker makes Voyage's ranking worse.
+    rerank_enabled: bool = False
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
+
+    # Voyage AI: the first 200M tokens per model are free. The client stops
+    # before passing this budget; the gap is a safety margin.
+    voyage_api_key: str = ""
+    voyage_token_budget: int = 190_000_000
+    voyage_usage_file: str = ".voyage_usage.json"
 
     # Chunking
     chunk_size: int = 2000
@@ -41,7 +50,12 @@ class Settings(BaseSettings):
     # Retrieval
     collection_name: str = "documents"
     retrieval_top_k: int = 50
-    rerank_top_n: int = 5
+    rerank_top_n: int = 5  # sources sent to the LLM, with or without reranking
+    # 1 is fastest and lightest on a CPU (no padding). Use about 32 on a GPU.
+    rerank_batch_size: int = Field(1, ge=1)
+    # How much the dense ranking counts against keyword search when the two
+    # are fused (1.0 = equally).
+    rrf_dense_weight: float = Field(1.0, gt=0)
     # Neighbour expansion radius: each reranked child is expanded to
     # [seq-R, seq+R] children within the same document. R=0 disables.
     # R=2 (5-child windows) wins pass@5/@10 vs the old fixed-bucket parents
@@ -59,6 +73,7 @@ class Settings(BaseSettings):
     eval_model: str = "claude-sonnet-5-5"
     eval_effort: str = "medium"
     eval_llm_cache_dir: str = "eval/llm_cache"
+    eval_rerank_cache: str = "eval/rerank_cache.db"
     eval_data_path: str = "eval/data"
     eval_results_dir: str = "eval/results"
     eval_concurrency: int = 5

@@ -13,7 +13,7 @@ router = APIRouter(prefix="/query", tags=["query"])
 
 @router.post("/", response_model=QueryResponse)
 async def query(request: Request, body: QueryRequest) -> QueryResponse:
-    """Query the RAG engine: embed → hybrid search → rerank → return."""
+    """Query the RAG engine: embed → hybrid search → (rerank) → answer."""
     client = request.app.state.qdrant
     embedder = getattr(request.app.state, "embedder", None)
     reranker = getattr(request.app.state, "reranker", None)

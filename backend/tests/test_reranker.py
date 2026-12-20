@@ -57,15 +57,16 @@ def test_rerank_empty_results(mock_settings):
 
 
 @patch("rag_engine.retrieval.reranker.settings")
-def test_rerank_fewer_than_top_n(mock_settings):
-    """Reranker should return all results if fewer than top_n."""
-    mock_settings.rerank_model = "test-reranker"
+def test_rerank_fewer_than_top_n_still_sorts(mock_settings):
+    """With fewer results than top_n, all come back, best first."""
+    mock_settings.rerank_batch_size = 1
 
     from rag_engine.retrieval.reranker import Reranker
 
     reranker = Reranker(model_name="test-reranker")
-    results = [_make_result("c1", "Text A", 0.8)]
+    reranker._model = MagicMock()
+    reranker._model.predict.return_value = np.array([0.1, 0.9])
+    results = [_make_result("c1", "Text A", 0.8), _make_result("c2", "Text B", 0.7)]
 
     reranked = reranker.rerank("test query", results, top_n=5)
-    assert len(reranked) == 1
-    assert reranked[0].chunk_id == "c1"
+    assert [r.chunk_id for r in reranked] == ["c2", "c1"]

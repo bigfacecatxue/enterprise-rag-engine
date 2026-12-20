@@ -41,6 +41,7 @@ def mock_expander():
 def mock_embedder():
     """Mock embedder that returns deterministic vectors."""
     embedder = MagicMock()
+    embedder.dense_dim = 384
     embedder.embed_texts.return_value = [[0.1] * 384]
     embedder.embed_sparse.return_value = [{"indices": [1, 2, 3], "values": [0.5, 0.3, 0.1]}]
     embedder.embed_query.return_value = [0.1] * 384

@@ -61,7 +61,10 @@ async def hybrid_search(
                 filter=query_filter,
             ),
         ],
-        query=models.FusionQuery(fusion=models.Fusion.RRF),
+        # k=2 is Qdrant's default. Weights follow the prefetch order above.
+        query=models.RrfQuery(
+            rrf=models.Rrf(k=2, weights=[settings.rrf_dense_weight, 1.0])
+        ),
         limit=top_k,
     )
 

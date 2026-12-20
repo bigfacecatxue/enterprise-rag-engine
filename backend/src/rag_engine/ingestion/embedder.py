@@ -1,4 +1,4 @@
-"""Embedding via FastEmbed (dense + sparse)."""
+"""Dense embeddings (FastEmbed, sentence-transformers or Voyage) + sparse BM25."""
 
 from __future__ import annotations
 
@@ -36,8 +36,9 @@ def strip_markdown_for_embedding(text: str) -> str:
 class Embedder:
     """Dense + sparse embeddings.
 
-    Dense backend auto-detects: FastEmbed if the model is in its supported
-    list (e.g. BAAI/bge-*), otherwise falls back to sentence-transformers
+    Dense backend auto-detects: the Voyage API for "voyage-*" models,
+    FastEmbed if the model is in its supported list (e.g. BAAI/bge-*),
+    otherwise falls back to sentence-transformers
     (e.g. finance-tuned models like FinLang/finance-embeddings-investopedia).
     Sparse always uses FastEmbed (BM25). All models lazy-load.
     """
@@ -50,12 +51,19 @@ class Embedder:
         self._dense_model_name = dense_model or settings.embedding_model
         self._sparse_model_name = sparse_model or settings.sparse_model
         self._dense_model: object | None = None
-        self._dense_backend: str = ""  # "fastembed" or "st"
+        self._dense_backend: str = ""  # "voyage", "fastembed" or "st"
         self._sparse_model: object | None = None
 
     def _load_dense(self) -> None:
         if self._dense_model is not None:
             return
+        if self._dense_model_name.startswith("voyage-"):
+            from rag_engine.ingestion.voyage import VoyageEmbeddings
+
+            self._dense_model = VoyageEmbeddings(self._dense_model_name)
+            self._dense_backend = "voyage"
+            return
+
         from fastembed import TextEmbedding
 
         supported = {m["model"] for m in TextEmbedding.list_supported_models()}
@@ -74,9 +82,23 @@ class Embedder:
 
             self._sparse_model = SparseTextEmbedding(model_name=self._sparse_model_name)
 
+    @property
+    def dense_dim(self) -> int:
+        """Vector size of the dense model."""
+        self._load_dense()
+        if self._dense_backend == "voyage":
+            from rag_engine.ingestion.voyage import DIMENSION
+
+            return DIMENSION
+        if self._dense_backend == "fastembed":
+            return self._dense_model.embedding_size  # type: ignore[union-attr]
+        return self._dense_model.get_sentence_embedding_dimension()  # type: ignore[union-attr]
+
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts using the dense model."""
         self._load_dense()
+        if self._dense_backend == "voyage":
+            return self._dense_model.embed(texts, "document")  # type: ignore[union-attr]
         if self._dense_backend == "fastembed":
             embeddings = list(self._dense_model.embed(texts))  # type: ignore[union-attr]
             return [
@@ -105,6 +127,8 @@ class Embedder:
     def embed_query(self, text: str) -> list[float]:
         """Embed a single query using the dense model."""
         self._load_dense()
+        if self._dense_backend == "voyage":
+            return self._dense_model.embed([text], "query")[0]  # type: ignore[union-attr]
         if self._dense_backend == "fastembed":
             embeddings = list(self._dense_model.query_embed(text))  # type: ignore[union-attr]
             e = embeddings[0]

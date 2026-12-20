@@ -77,12 +77,13 @@ def _eval_expander() -> QueryExpander:
 
 
 @lru_cache(maxsize=1)
-def _retrieval_models() -> tuple[Embedder, Reranker]:
+def _retrieval_models() -> tuple[Embedder, Reranker | None]:
     """Load the embedder and reranker once per run, not once per question."""
+    from rag_engine.eval.rerank_cache import CachedReranker
     from rag_engine.ingestion.embedder import Embedder
-    from rag_engine.retrieval.reranker import Reranker
 
-    return Embedder(), Reranker()
+    reranker = CachedReranker(settings.eval_rerank_cache) if settings.rerank_enabled else None
+    return Embedder(), reranker
 
 
 # --- Stage 1: Parsing ---
@@ -288,35 +289,18 @@ async def _retrieve_and_check(
     reranker: object,
     expander: object | None = None,
 ) -> RetrievalResult:
-    """Retrieve chunks for a question and check evidence overlap."""
-    from rag_engine.retrieval.search import expand_to_neighbours, hybrid_search
+    """Retrieve sources for a question as the service does; check them for evidence."""
+    from rag_engine.retrieval.engine import rank_chunks
+    from rag_engine.retrieval.search import expand_to_neighbours
 
-    # Expand query for embedding (keeps original for reranking)
-    search_query = item.question
-    if expander is not None:
-        search_query = expander.expand(item.question)  # type: ignore[union-attr]
-
-    # Retrieve with a larger top_k to compute pass@5/10/20
-    # Use hybrid_search + rerank directly (skip LLM generation)
-    dense_vector = embedder.embed_query(search_query)  # type: ignore[union-attr]
-    sparse_vector = embedder.embed_query_sparse(search_query)  # type: ignore[union-attr]
-
-    results = await hybrid_search(
+    ranked = await rank_chunks(
         client=client,  # type: ignore[arg-type]
-        collection_name=settings.collection_name,
-        dense_vector=dense_vector,
-        sparse_vector=sparse_vector,
-        top_k=40,
+        query=item.question,
         company_name=item.company,
-    )
-
-    reranked = reranker.rerank(query=item.question, results=results, top_n=20)  # type: ignore[union-attr]
-
-    # Expand child chunks to parent text for richer context
-    reranked = await expand_to_neighbours(
-        client=client,  # type: ignore[arg-type]
-        collection_name=settings.collection_name,
-        results=reranked,
+        top_n=20,
+        embedder=embedder,  # type: ignore[arg-type]
+        reranker=reranker,  # type: ignore[arg-type]
+        expander=expander,  # type: ignore[arg-type]
     )
 
     def contains_evidence(sources: list[SearchResult]) -> bool:
@@ -332,18 +316,26 @@ async def _retrieve_and_check(
         return not pages.isdisjoint(item.evidence_pages)
 
     checks: dict[str, bool] = {}
+    sources: dict[int, list[SearchResult]] = {}
     for k in (5, 10, 20):
-        top = reranked[:k]
+        # Cut to k first, then add neighbours: the service's order. The other way
+        # round, "top 5" would hold about twice the text the LLM really gets.
+        sources[k] = await expand_to_neighbours(
+            client=client,  # type: ignore[arg-type]
+            collection_name=settings.collection_name,
+            results=ranked[:k],
+        )
         from_source = [
-            s for s in top if Path(str(s.metadata.source_file)).name == item.source_doc
+            s for s in sources[k]
+            if Path(str(s.metadata.source_file)).name == item.source_doc
         ]
-        checks[f"pass_at_{k}"] = contains_evidence(top)
+        checks[f"pass_at_{k}"] = contains_evidence(sources[k])
         checks[f"source_at_{k}"] = contains_evidence(from_source)
         checks[f"page_at_{k}"] = covers_evidence_page(from_source)
 
     return RetrievalResult(
         question_id=item.question_id,
-        retrieved_chunks=[s.text for s in reranked[:5]],  # for inspection and reuse
+        retrieved_chunks=[s.text for s in sources[5]],  # for inspection and reuse
         **checks,
     )
 
@@ -699,8 +691,12 @@ async def run_eval(
             "llm_model": settings.llm_model,
             "query_expansion_enabled": settings.query_expansion_enabled,
             "expand_radius": settings.expand_radius,
+            "rrf_dense_weight": settings.rrf_dense_weight,
+            "collection_name": settings.collection_name,
             "embedding_model": settings.embedding_model,
-            "rerank_model": settings.rerank_model,
+            "retrieval_top_k": settings.retrieval_top_k,
+            "rerank_top_n": settings.rerank_top_n,
+            "rerank_model": settings.rerank_model if settings.rerank_enabled else None,
         },
     )
 

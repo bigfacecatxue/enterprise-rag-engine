@@ -15,29 +15,39 @@ from rag_engine.models.schemas import Chunk
 
 logger = logging.getLogger(__name__)
 
-DENSE_DIM = 384  # BAAI/bge-small-en-v1.5
-
 
 async def ensure_collection(
     client: AsyncQdrantClient,
     collection_name: str,
+    dense_dim: int,
 ) -> None:
     """Create the Qdrant collection if it doesn't exist.
 
-    Uses named vectors: 'dense' (384-dim) + 'sparse' (BM25). Adds payload
+    Uses named vectors: 'dense' (`dense_dim`) + 'sparse' (BM25). Adds payload
     indexes on `document_id` (keyword) and `sequence_index` (integer) so
     neighbour-expansion range queries hit an index.
+
+    Raises ValueError if the collection was built for another vector size, before
+    `ingest_pdf` deletes anything from it.
     """
     collections = await client.get_collections()
     existing = [c.name for c in collections.collections]
     if collection_name in existing:
+        info = await client.get_collection(collection_name)
+        size = info.config.params.vectors["dense"].size
+        if size != dense_dim:
+            raise ValueError(
+                f"Collection '{collection_name}' holds {size}-dimension vectors, but "
+                f"{settings.embedding_model} makes {dense_dim}. Ingest into a new "
+                "collection, or set EMBEDDING_MODEL to the model it was built with."
+            )
         return
 
     await client.create_collection(
         collection_name=collection_name,
         vectors_config={
             "dense": models.VectorParams(
-                size=DENSE_DIM,
+                size=dense_dim,
                 distance=models.Distance.COSINE,
             ),
         },
@@ -96,7 +106,9 @@ async def ingest_pdf(
     Returns (document_id, chunks_created).
     """
     collection = collection_name or settings.collection_name
-    await ensure_collection(client, collection)
+    if embedder is None:
+        embedder = Embedder()
+    await ensure_collection(client, collection, embedder.dense_dim)
 
     # Generate ID first (needed as cache key)
     document_id = generate_document_id(file_path, company_name)
@@ -149,9 +161,6 @@ async def ingest_pdf(
 
     # Embed and upsert in batches to avoid OOM on large documents. With
     # pseudo-parents there are no parent chunks — all chunks are children.
-    if embedder is None:
-        embedder = Embedder()
-
     batch_size = settings.ingestion_batch_size
     total_upserted = 0
     for start in range(0, len(chunks), batch_size):

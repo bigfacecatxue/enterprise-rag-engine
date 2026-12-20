@@ -1,4 +1,4 @@
-"""Retrieval engine: embed → hybrid search → rerank → generate answer."""
+"""Retrieval engine: embed → hybrid search → (rerank) → generate answer."""
 
 from __future__ import annotations
 
@@ -23,6 +23,46 @@ from rag_engine.retrieval.reranker import Reranker
 from rag_engine.retrieval.search import expand_to_neighbours, hybrid_search
 
 
+async def rank_chunks(
+    client: AsyncQdrantClient,
+    query: str,
+    collection_name: str = "",
+    company_name: str = "",
+    top_k: int = 0,
+    top_n: int = 0,
+    embedder: Embedder | None = None,
+    reranker: Reranker | None = None,
+    expander: QueryExpander | None = None,
+) -> list[SearchResult]:
+    """Find the `top_n` best chunks, best first, before neighbours are added.
+
+    The eval calls this too, so it measures what users get. Reranking happens
+    when a reranker is passed in or `settings.rerank_enabled` is on.
+    """
+    if embedder is None:
+        embedder = Embedder()
+    if reranker is None and settings.rerank_enabled:
+        reranker = Reranker()
+    if expander is None:
+        expander = QueryExpander()
+    n = top_n or settings.rerank_top_n
+
+    # The expanded query is only for search; reranking uses the original.
+    expanded_query = expander.expand(query)
+
+    results = await hybrid_search(
+        client=client,
+        collection_name=collection_name or settings.collection_name,
+        dense_vector=embedder.embed_query(expanded_query),
+        sparse_vector=embedder.embed_query_sparse(expanded_query),
+        top_k=top_k or settings.retrieval_top_k,
+        company_name=company_name,
+    )
+    if reranker is None:
+        return results[:n]
+    return reranker.rerank(query=query, results=results, top_n=n)
+
+
 async def retrieve(
     client: AsyncQdrantClient,
     query: str,
@@ -35,47 +75,30 @@ async def retrieve(
     generator: AnswerGenerator | None = None,
     expander: QueryExpander | None = None,
 ) -> QueryResponse:
-    """Orchestrate retrieval: expand → embed → hybrid search → rerank → generate."""
+    """Orchestrate retrieval: expand → embed → hybrid search → (rerank) → generate."""
     collection = collection_name or settings.collection_name
-    k = top_k or settings.retrieval_top_k
-    n = top_n or settings.rerank_top_n
-
-    if embedder is None:
-        embedder = Embedder()
-    if reranker is None:
-        reranker = Reranker()
     if generator is None:
         generator = AnswerGenerator()
-    if expander is None:
-        expander = QueryExpander()
 
-    # Expand query for embedding (keeps original for reranking/generation)
-    expanded_query = expander.expand(query)
-
-    # Embed expanded query
-    dense_vector = embedder.embed_query(expanded_query)
-    sparse_vector = embedder.embed_query_sparse(expanded_query)
-
-    # Hybrid search
-    results: list[SearchResult] = await hybrid_search(
+    ranked = await rank_chunks(
         client=client,
+        query=query,
         collection_name=collection,
-        dense_vector=dense_vector,
-        sparse_vector=sparse_vector,
-        top_k=k,
         company_name=company_name,
+        top_k=top_k,
+        top_n=top_n,
+        embedder=embedder,
+        reranker=reranker,
+        expander=expander,
     )
 
-    # Rerank with original query (cross-encoder handles semantic matching)
-    reranked = reranker.rerank(query=query, results=results, top_n=n)
-
-    # Expand child chunks to parent text for richer context
-    reranked = await expand_to_neighbours(client, collection, reranked)
+    # Add the neighbouring chunks for richer context
+    sources = await expand_to_neighbours(client, collection, ranked)
 
     # Generate answer with original query
-    answer = await generator.generate(query=query, sources=reranked)
+    answer = await generator.generate(query=query, sources=sources)
 
-    return QueryResponse(answer=answer, sources=reranked)
+    return QueryResponse(answer=answer, sources=sources)
 
 
 async def retrieve_stream(
@@ -90,44 +113,30 @@ async def retrieve_stream(
     generator: AnswerGenerator | None = None,
     expander: QueryExpander | None = None,
 ) -> AsyncIterator[SSEEvent]:
-    """Streaming retrieval: expand → embed → search → rerank → stream answer."""
+    """Streaming retrieval: expand → embed → search → (rerank) → stream answer."""
     try:
         collection = collection_name or settings.collection_name
-        k = top_k or settings.retrieval_top_k
-        n = top_n or settings.rerank_top_n
-
-        if embedder is None:
-            embedder = Embedder()
-        if reranker is None:
-            reranker = Reranker()
         if generator is None:
             generator = AnswerGenerator()
-        if expander is None:
-            expander = QueryExpander()
 
-        # Expand query for embedding (keeps original for reranking/generation)
-        expanded_query = expander.expand(query)
-
-        dense_vector = embedder.embed_query(expanded_query)
-        sparse_vector = embedder.embed_query_sparse(expanded_query)
-
-        results: list[SearchResult] = await hybrid_search(
+        ranked = await rank_chunks(
             client=client,
+            query=query,
             collection_name=collection,
-            dense_vector=dense_vector,
-            sparse_vector=sparse_vector,
-            top_k=k,
             company_name=company_name,
+            top_k=top_k,
+            top_n=top_n,
+            embedder=embedder,
+            reranker=reranker,
+            expander=expander,
         )
 
-        reranked = reranker.rerank(query=query, results=results, top_n=n)
+        # Add the neighbouring chunks for richer context
+        sources = await expand_to_neighbours(client, collection, ranked)
 
-        # Expand child chunks to parent text for richer context
-        reranked = await expand_to_neighbours(client, collection, reranked)
+        yield SSESourcesEvent(sources=sources)
 
-        yield SSESourcesEvent(sources=reranked)
-
-        async for chunk in generator.generate_stream(query=query, sources=reranked):
+        async for chunk in generator.generate_stream(query=query, sources=sources):
             yield SSEAnswerChunkEvent(text=chunk)
 
         yield SSEDoneEvent()

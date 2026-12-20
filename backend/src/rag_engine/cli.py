@@ -112,7 +112,7 @@ async def cmd_query(args: argparse.Namespace) -> None:
 
     # Pre-load models once
     embedder = Embedder()
-    reranker = Reranker()
+    reranker = Reranker() if settings.rerank_enabled else None
     generator = AnswerGenerator()
     expander = QueryExpander()
 

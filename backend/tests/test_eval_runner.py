@@ -271,10 +271,12 @@ async def test_retrieval_evidence_found_across_chunks():
     mock_search = AsyncMock(return_value=mock_results)
     mock_expand = AsyncMock(return_value=mock_results)
     with (
-        patch("rag_engine.retrieval.search.hybrid_search", mock_search),
+        patch("rag_engine.retrieval.engine.hybrid_search", mock_search),
         patch("rag_engine.retrieval.search.expand_to_neighbours", mock_expand),
     ):
-        result = await _retrieve_and_check(item, mock_client, mock_embedder, mock_reranker)
+        result = await _retrieve_and_check(
+            item, mock_client, mock_embedder, mock_reranker, MagicMock()
+        )
 
     # Evidence spans 3 chunks — concatenation should find it
     assert result.pass_at_5 is True
@@ -304,10 +306,12 @@ async def test_retrieval_passes_company_name_filter():
     mock_search = AsyncMock(return_value=mock_results)
     mock_expand = AsyncMock(return_value=mock_results)
     with (
-        patch("rag_engine.retrieval.search.hybrid_search", mock_search),
+        patch("rag_engine.retrieval.engine.hybrid_search", mock_search),
         patch("rag_engine.retrieval.search.expand_to_neighbours", mock_expand),
     ):
-        await _retrieve_and_check(item, MagicMock(), mock_embedder, mock_reranker)
+        await _retrieve_and_check(
+            item, MagicMock(), mock_embedder, mock_reranker, MagicMock()
+        )
 
     # Verify company_name was passed through
     call_kwargs = mock_search.call_args[1]
@@ -490,11 +494,10 @@ async def test_retrieval_checks_source_document_and_page(
         metadata=ChunkMetadata(document_id="d", source_file=source_file, page_numbers=pages),
     )
     with (
-        patch("rag_engine.retrieval.search.hybrid_search", AsyncMock(return_value=[hit])),
+        patch("rag_engine.retrieval.engine.hybrid_search", AsyncMock(return_value=[hit])),
         patch("rag_engine.retrieval.search.expand_to_neighbours", AsyncMock(return_value=[hit])),
     ):
-        reranker = MagicMock()
-        result = await _retrieve_and_check(item, MagicMock(), MagicMock(), reranker)
+        result = await _retrieve_and_check(item, MagicMock(), MagicMock(), None, MagicMock())
 
     assert result.pass_at_5 is True
     assert result.source_at_5 is source_ok
@@ -515,3 +518,30 @@ def test_row_to_item_reads_id_and_one_indexed_pages():
     assert item["question_id"] == "fb_1"
     assert item["evidence_pages"] == [48, 60]
     assert item["source_doc"] == "ACME_2022_10K.pdf"
+
+
+@pytest.mark.asyncio
+async def test_retrieval_cuts_to_k_before_adding_neighbours():
+    """Same order as the service, so "top 5" means the 5 chunks users get."""
+    from rag_engine.eval.runner import _retrieve_and_check
+    from rag_engine.models.schemas import ChunkMetadata, SearchResult
+
+    item = FinanceBenchItem(
+        question_id="q1", question="Q?", answer="A", evidence_text="", source_doc="a.pdf",
+    )
+    hits = [
+        SearchResult(
+            chunk_id=str(i), text="t", score=1.0,
+            metadata=ChunkMetadata(document_id="d", source_file="a.pdf"),
+        )
+        for i in range(50)
+    ]
+    expand = AsyncMock(side_effect=lambda client, collection_name, results: results)
+    with (
+        patch("rag_engine.retrieval.engine.hybrid_search", AsyncMock(return_value=hits)),
+        patch("rag_engine.retrieval.search.expand_to_neighbours", expand),
+    ):
+        result = await _retrieve_and_check(item, MagicMock(), MagicMock(), None, MagicMock())
+
+    assert [len(c.kwargs["results"]) for c in expand.call_args_list] == [5, 10, 20]
+    assert len(result.retrieved_chunks) == 5

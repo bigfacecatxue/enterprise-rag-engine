@@ -38,6 +38,7 @@ eval/results/
 backend/eval/data/
 backend/eval/results/
 backend/eval/llm_cache/
+backend/eval/rerank_cache.db*
 
 # Parse cache
 .parse_cache/
@@ -47,3 +48,6 @@ backend/eval/llm_cache/
 
 # Docker
 docker-compose.override.yml
+
+# Voyage free-token usage counter
+.voyage_usage.json

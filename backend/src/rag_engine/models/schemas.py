@@ -59,10 +59,10 @@ class SearchResult(BaseModel):
 class QueryRequest(BaseModel):
     query: str
     # 0 means "use the configured default" (settings.retrieval_top_k /
-    # settings.rerank_top_n). top_k is the hybrid-search candidate pool fed
-    # to the reranker; top_n is the number of sources returned to the LLM.
+    # settings.rerank_top_n). top_k is the number of hybrid-search
+    # candidates; top_n is the number of sources returned to the LLM.
     top_k: int = Field(0, ge=0, description="Hybrid search candidates (0 = default)")
-    top_n: int = Field(0, ge=0, description="Sources returned after reranking (0 = default)")
+    top_n: int = Field(0, ge=0, description="Sources returned (0 = default)")
     company_name: str = ""
     collection: str = ""
 
