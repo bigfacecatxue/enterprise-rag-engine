@@ -230,6 +230,12 @@ def test_parsing_stage_gate_failure(tmp_path: Path):
 # --- Retrieval evidence checking tests ---
 
 
+def _same_order_reranker() -> MagicMock:
+    reranker = MagicMock()
+    reranker.rerank.side_effect = lambda query, results, top_n: results[:top_n]
+    return reranker
+
+
 @pytest.mark.asyncio
 async def test_retrieval_evidence_found_across_chunks():
     """Evidence spanning multiple chunks should be found via concatenation."""
@@ -497,7 +503,9 @@ async def test_retrieval_checks_source_document_and_page(
         patch("rag_engine.retrieval.engine.hybrid_search", AsyncMock(return_value=[hit])),
         patch("rag_engine.retrieval.search.expand_to_neighbours", AsyncMock(return_value=[hit])),
     ):
-        result = await _retrieve_and_check(item, MagicMock(), MagicMock(), None, MagicMock())
+        result = await _retrieve_and_check(
+            item, MagicMock(), MagicMock(), _same_order_reranker(), MagicMock()
+        )
 
     assert result.pass_at_5 is True
     assert result.source_at_5 is source_ok
@@ -541,7 +549,9 @@ async def test_retrieval_cuts_to_k_before_adding_neighbours():
         patch("rag_engine.retrieval.engine.hybrid_search", AsyncMock(return_value=hits)),
         patch("rag_engine.retrieval.search.expand_to_neighbours", expand),
     ):
-        result = await _retrieve_and_check(item, MagicMock(), MagicMock(), None, MagicMock())
+        result = await _retrieve_and_check(
+            item, MagicMock(), MagicMock(), _same_order_reranker(), MagicMock()
+        )
 
     assert [len(c.kwargs["results"]) for c in expand.call_args_list] == [5, 10, 20]
     assert len(result.retrieved_chunks) == 5

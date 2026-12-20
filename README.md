@@ -7,7 +7,7 @@ A retrieval-augmented generation (RAG) engine for querying financial documents (
 ```
 PDF ─→ Parse (pymupdf4llm) ─→ Chunk (table-aware, parent/child) ─→ Embed (dense + sparse) ─→ Qdrant
                                                                                                 │
-Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank (optional) ─→ Claude ─→ Answer
+Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank ─→ Claude ─→ Answer
 ```
 
 **Key components:**
@@ -15,7 +15,7 @@ Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank (option
 | Component | Description |
 |---|---|
 | **Ingestion** | PDF → markdown parsing, table-aware parent/child chunking, dense (Voyage, or a local model) + sparse (BM25) embeddings |
-| **Retrieval** | Hybrid search with Reciprocal Rank Fusion, neighbouring-chunk expansion, optional cross-encoder reranking |
+| **Retrieval** | Hybrid search with Reciprocal Rank Fusion, reranking (Voyage, or a local cross-encoder), neighbouring-chunk expansion |
 | **Generation** | Claude-powered answer generation with source citations, streaming support |
 | **Evaluation** | Evidence recall (text, source document, page), answer correctness, faithfulness, relevancy, precision and recall; Claude as judge, run on a Claude subscription via Claude Code |
 
@@ -24,7 +24,7 @@ Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank (option
 - **Python 3.12+**
 - **Docker** (for Qdrant vector database)
 - **Anthropic API key** (for answer generation)
-- **Voyage AI API key** (for embeddings; not needed with a local embedding model)
+- **Voyage AI API key** (for embeddings and reranking; not needed with local models)
 - [uv](https://docs.astral.sh/uv/) (recommended package manager)
 
 ## Quick Start
@@ -66,7 +66,7 @@ ANTHROPIC_API_KEY=sk-ant-...
 VOYAGE_API_KEY=pa-...
 ```
 
-With the default embedding model, the text of your documents and questions is sent to Voyage AI. To keep embeddings on your machine, set `EMBEDDING_MODEL=BAAI/bge-small-en-v1.5` instead of a Voyage key.
+With the default models, the text of your documents and questions is sent to Voyage AI. To embed and search on your machine, set `EMBEDDING_MODEL=BAAI/bge-small-en-v1.5` and `RERANK_ENABLED=false` instead of a Voyage key.
 
 A collection only works with the embedding model it was built with. After changing `EMBEDDING_MODEL`, ingest into a new collection.
 
@@ -143,14 +143,15 @@ All settings can be overridden via environment variables or a `.env` file in `ba
 | `QDRANT_HOST` | `localhost` | Qdrant server host |
 | `QDRANT_PORT` | `6333` | Qdrant server port |
 | `ANTHROPIC_API_KEY` | (required) | Anthropic API key for Claude |
-| `VOYAGE_API_KEY` | (required for `voyage-*`) | Voyage AI API key |
+| `VOYAGE_API_KEY` | (required for `voyage-*`, `rerank-*`) | Voyage AI API key |
 | `EMBEDDING_MODEL` | `voyage-4-large` | Dense embedding model |
 | `LLM_MODEL` | `claude-sonnet-4-6` | Model for answer generation |
 | `COLLECTION_NAME` | `documents` | Default Qdrant collection |
 | `CHUNK_SIZE` | `2000` | Child chunk size (characters) |
 | `PARENT_CHUNK_SIZE` | `8000` | Parent chunk size (characters) |
 | `RETRIEVAL_TOP_K` | `50` | Candidates from hybrid search |
-| `RERANK_ENABLED` | `false` | Rerank candidates with `RERANK_MODEL` |
+| `RERANK_ENABLED` | `true` | Rerank candidates with `RERANK_MODEL` |
+| `RERANK_MODEL` | `rerank-3` | Voyage reranker, or a local cross-encoder |
 | `RERANK_TOP_N` | `5` | Sources sent to Claude, with or without reranking |
 
 ## Running Tests

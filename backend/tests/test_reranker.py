@@ -70,3 +70,17 @@ def test_rerank_fewer_than_top_n_still_sorts(mock_settings):
 
     reranked = reranker.rerank("test query", results, top_n=5)
     assert [r.chunk_id for r in reranked] == ["c2", "c1"]
+
+
+def test_rerank_models_use_voyage():
+    """"rerank-*" goes to Voyage with the query and texts, and results are sorted."""
+    from rag_engine.retrieval.reranker import Reranker
+
+    with patch("rag_engine.ingestion.voyage.VoyageReranker") as voyage:
+        voyage.return_value.score.return_value = [0.1, 0.9]
+        results = [_make_result("c1", "Text A", 0.8), _make_result("c2", "Text B", 0.7)]
+        reranked = Reranker(model_name="rerank-3").rerank("q", results, top_n=1)
+
+    voyage.assert_called_once_with("rerank-3")
+    voyage.return_value.score.assert_called_once_with("q", ["Text A", "Text B"])
+    assert [(r.chunk_id, r.score) for r in reranked] == [("c2", 0.9)]

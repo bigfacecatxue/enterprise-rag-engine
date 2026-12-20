@@ -8,6 +8,12 @@ from rag_engine.main import app
 from rag_engine.models.schemas import Chunk, ChunkMetadata
 
 
+@pytest.fixture(autouse=True)
+def no_voyage_account(monkeypatch):
+    """Without a key, a test that reaches the real Voyage API fails instead."""
+    monkeypatch.setattr("rag_engine.config.settings.voyage_api_key", "")
+
+
 @pytest.fixture
 def mock_qdrant():
     mock = AsyncMock()

@@ -13,9 +13,11 @@ class Settings(BaseSettings):
     # HuggingFace finetunes (e.g. finance-tuned models if/when needed).
     embedding_model: str = "voyage-4-large"
     sparse_model: str = "Qdrant/bm25"
-    # Off: on FinanceBench this reranker makes Voyage's ranking worse.
-    rerank_enabled: bool = False
-    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    # "rerank-*" models use the Voyage API; others run here as cross-encoders.
+    # Don't pair BAAI/bge-reranker-v2-m3 with Voyage embeddings: on FinanceBench
+    # it makes their ranking worse.
+    rerank_enabled: bool = True
+    rerank_model: str = "rerank-3"
 
     # Voyage AI: the first 200M tokens per model are free. The client stops
     # before passing this budget; the gap is a safety margin.
@@ -51,7 +53,8 @@ class Settings(BaseSettings):
     collection_name: str = "documents"
     retrieval_top_k: int = 50
     rerank_top_n: int = 5  # sources sent to the LLM, with or without reranking
-    # 1 is fastest and lightest on a CPU (no padding). Use about 32 on a GPU.
+    # For local rerankers. 1 is fastest and lightest on a CPU (no padding); use
+    # about 32 on a GPU.
     rerank_batch_size: int = Field(1, ge=1)
     # How much the dense ranking counts against keyword search when the two
     # are fused (1.0 = equally).

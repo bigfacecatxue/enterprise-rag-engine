@@ -1,4 +1,4 @@
-"""Tests for the Voyage embeddings client."""
+"""Tests for the Voyage embeddings and reranking clients."""
 
 import json
 from unittest.mock import patch
@@ -6,7 +6,12 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from rag_engine.ingestion.voyage import FreeAllowanceError, VoyageEmbeddings, VoyageError
+from rag_engine.ingestion.voyage import (
+    FreeAllowanceError,
+    VoyageEmbeddings,
+    VoyageError,
+    VoyageReranker,
+)
 
 
 @pytest.fixture
@@ -95,3 +100,31 @@ def test_missing_key_is_a_clear_error():
         pytest.raises(VoyageError, match="VOYAGE_API_KEY"),
     ):
         VoyageEmbeddings("voyage-4-large")
+
+
+def _reranker(tmp_path, handler, **kwargs) -> VoyageReranker:
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    return VoyageReranker(
+        "rerank-3", api_key="k", usage_file=tmp_path / "usage.json", http=http, **kwargs
+    )
+
+
+def test_rerank_scores_come_back_in_document_order(tmp_path):
+    def handler(request):
+        assert request.url.path == "/v1/rerank"
+        body = json.loads(request.content)
+        assert (body["query"], body["documents"]) == ("q", ["a", "b"])
+        data = [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.2}]
+        return httpx.Response(200, json={"data": data, "usage": {"total_tokens": 7}})
+
+    assert _reranker(tmp_path, handler).score("q", ["a", "b"]) == [0.2, 0.9]
+    assert json.loads((tmp_path / "usage.json").read_text()) == {"rerank-3": 7}
+
+
+def test_rerank_budget_counts_the_query_once_per_document(tmp_path):
+    def handler(request):
+        raise AssertionError("must not be sent")
+
+    # 100 query characters x 10 documents is about 500 tokens at worst.
+    with pytest.raises(FreeAllowanceError):
+        _reranker(tmp_path, handler, token_budget=400).score("q" * 100, ["d"] * 10)

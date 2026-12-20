@@ -1,7 +1,8 @@
 """Reranker that keeps its scores on disk.
 
-Reranking takes most of a retrieval eval's time on a CPU. Saving each score lets
-a stopped run continue, and lets runs that retrieve the same chunks share work.
+Local reranking takes most of a retrieval eval's time, and hosted reranking uses
+up tokens. Saving each score lets a stopped run continue, and lets runs that
+retrieve the same chunks share work.
 """
 
 from __future__ import annotations
@@ -23,20 +24,21 @@ class CachedReranker(Reranker):
         self._db = sqlite3.connect(path)
         self._db.execute("CREATE TABLE IF NOT EXISTS scores (key TEXT PRIMARY KEY, score REAL)")
 
-    def _key(self, pair: tuple[str, str]) -> str:
-        return hashlib.sha256(json.dumps([self._model_name, *pair]).encode()).hexdigest()
+    def _key(self, query: str, text: str) -> str:
+        return hashlib.sha256(json.dumps([self._model_name, query, text]).encode()).hexdigest()
 
-    def _score(self, pairs: list[tuple[str, str]]) -> list[float]:
-        keys = [self._key(p) for p in pairs]
+    def _score(self, query: str, texts: list[str]) -> list[float]:
+        keys = [self._key(query, t) for t in texts]
         known: dict[str, float] = {}
         for key in keys:
             row = self._db.execute("SELECT score FROM scores WHERE key = ?", (key,)).fetchone()
             if row:
                 known[key] = row[0]
 
-        missing = {k: p for k, p in zip(keys, pairs, strict=True) if k not in known}
+        missing = {k: t for k, t in zip(keys, texts, strict=True) if k not in known}
         if missing:
-            new = dict(zip(missing, super()._score(list(missing.values())), strict=True))
+            scores = super()._score(query, list(missing.values()))
+            new = dict(zip(missing, scores, strict=True))
             with self._db:
                 self._db.executemany("INSERT OR REPLACE INTO scores VALUES (?, ?)", new.items())
             known.update(new)
