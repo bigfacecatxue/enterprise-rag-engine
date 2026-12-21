@@ -24,10 +24,9 @@ def _make_result(chunk_id: str, text: str) -> SearchResult:
 
 @pytest.mark.asyncio
 @patch("rag_engine.retrieval.engine.expand_to_neighbours", new_callable=AsyncMock)
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
-async def test_retrieve_uses_generator(mock_search, mock_expand):
+async def test_retrieve_uses_generator(mock_expand, mock_store):
     """Generator should be called with query and reranked sources."""
-    mock_search.return_value = [
+    mock_store.hybrid_search.return_value = [
         _make_result("c1", "Revenue was $1B."),
         _make_result("c2", "Net income was $200M."),
     ]
@@ -37,7 +36,6 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = reranked
@@ -48,10 +46,8 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
     mock_expander = MagicMock()
     mock_expander.expand.side_effect = lambda q: q
 
-    client = AsyncMock()
-
     response = await retrieve(
-        client=client,
+        store=mock_store,
         query="What was revenue?",
         embedder=mock_embedder,
         reranker=mock_reranker,
@@ -65,15 +61,13 @@ async def test_retrieve_uses_generator(mock_search, mock_expand):
 
 @pytest.mark.asyncio
 @patch("rag_engine.retrieval.engine.expand_to_neighbours", new_callable=AsyncMock)
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
-async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expand):
+async def test_retrieve_generator_fallback_on_no_results(mock_expand, mock_store):
     """With no search results, generator should still be called and return fallback."""
-    mock_search.return_value = []
+    mock_store.hybrid_search.return_value = []
     mock_expand.return_value = []
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = []
@@ -84,10 +78,8 @@ async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expan
     mock_expander = MagicMock()
     mock_expander.expand.side_effect = lambda q: q
 
-    client = AsyncMock()
-
     response = await retrieve(
-        client=client,
+        store=mock_store,
         query="Unknown?",
         embedder=mock_embedder,
         reranker=mock_reranker,
@@ -103,17 +95,16 @@ async def test_retrieve_generator_fallback_on_no_results(mock_search, mock_expan
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
 @patch("rag_engine.retrieval.engine.Reranker")
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
 async def test_reranker_runs_only_when_enabled(
-    mock_search, mock_reranker_cls, enabled, mock_embedder, mock_expander, monkeypatch
+    mock_reranker_cls, enabled, mock_store, mock_embedder, mock_expander, monkeypatch
 ):
     monkeypatch.setattr("rag_engine.retrieval.engine.settings.rerank_enabled", enabled)
     hits = [_make_result(f"c{i}", "t") for i in range(8)]
-    mock_search.return_value = hits
+    mock_store.hybrid_search.return_value = hits
     mock_reranker_cls.return_value.rerank.return_value = hits[::-1][:5]
 
     ranked = await rank_chunks(
-        AsyncMock(), "Q?", embedder=mock_embedder, expander=mock_expander
+        mock_store, "Q?", embedder=mock_embedder, expander=mock_expander
     )
 
     assert mock_reranker_cls.called is enabled
@@ -141,42 +132,38 @@ def test_mix_keeps_the_share_in_every_top_k():
 
 
 @pytest.mark.asyncio
-@patch("rag_engine.retrieval.engine.list_filings", new_callable=AsyncMock)
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
 async def test_picked_filings_get_their_share(
-    mock_search, mock_list, mock_embedder, mock_expander, monkeypatch
+    mock_store, mock_embedder, mock_expander, monkeypatch
 ):
     monkeypatch.setattr("rag_engine.retrieval.engine.settings.rerank_enabled", False)
-    mock_list.return_value = [MagicMock(), MagicMock()]
+    mock_store.list_filings.return_value = [MagicMock(), MagicMock()]
     selector = MagicMock(enabled=True)
     selector.select.return_value = ["a"]
     everywhere = [_hit(f"b{i}", "b", 0.9 - i / 100) for i in range(5)]
     in_a = [_hit(f"a{i}", "a", 0.5 - i / 100) for i in range(5)]
-    mock_search.side_effect = lambda **kw: in_a if kw["document_ids"] else everywhere
+    mock_store.hybrid_search.side_effect = lambda **kw: in_a if kw["document_ids"] else everywhere
 
     ranked = await rank_chunks(
-        AsyncMock(), "Q?", company_name="ACME", top_n=5, embedder=mock_embedder,
+        mock_store, "Q?", company_name="ACME", top_n=5, embedder=mock_embedder,
         reranker=None, expander=mock_expander, selector=selector,
     )
 
     assert [r.chunk_id for r in ranked] == ["a0", "a1", "b0", "a2", "b1"]
-    selector.select.assert_called_once_with("Q?", mock_list.return_value)
+    selector.select.assert_called_once_with("Q?", mock_store.list_filings.return_value)
 
 
 @pytest.mark.asyncio
-@patch("rag_engine.retrieval.engine.list_filings", new_callable=AsyncMock)
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
 async def test_no_selection_when_the_user_filters(
-    mock_search, mock_list, mock_embedder, mock_expander, monkeypatch
+    mock_store, mock_embedder, mock_expander, monkeypatch
 ):
     monkeypatch.setattr("rag_engine.retrieval.engine.settings.rerank_enabled", False)
     selector = MagicMock(enabled=True)
-    mock_search.return_value = []
+    mock_store.hybrid_search.return_value = []
 
     await rank_chunks(
-        AsyncMock(), "Q?", company_name="ACME", fiscal_year=2022, embedder=mock_embedder,
+        mock_store, "Q?", company_name="ACME", fiscal_year=2022, embedder=mock_embedder,
         reranker=None, expander=mock_expander, selector=selector,
     )
 
-    mock_list.assert_not_called()
+    mock_store.list_filings.assert_not_called()
     selector.select.assert_not_called()

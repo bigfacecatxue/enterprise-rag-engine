@@ -217,7 +217,7 @@ async def run_retrieval_stage(
 
     Only evaluates questions that passed the parsing stage (if results provided).
     """
-    from qdrant_client import AsyncQdrantClient
+    from rag_engine.store import create_store
 
     # Filter to questions that passed parsing (index-based)
     if parsing_results is not None:
@@ -231,7 +231,7 @@ async def run_retrieval_stage(
     embedder, reranker = _retrieval_models()
     expander = _eval_expander()
     selector = _eval_selector()
-    client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
+    store = create_store()
 
     results: list[RetrievalResult] = []
 
@@ -248,7 +248,7 @@ async def run_retrieval_stage(
             for item in batch:
                 try:
                     result = await _retrieve_and_check(
-                        item, client, embedder, reranker, expander, selector
+                        item, store, embedder, reranker, expander, selector
                     )
                     results.append(result)
                 except UsageLimitError:
@@ -259,7 +259,7 @@ async def run_retrieval_stage(
                         RetrievalResult(question_id=item.question_id, error=repr(exc))
                     )
     finally:
-        await client.close()
+        await store.close()
 
     # Build report. Questions where retrieval crashed are reported as errors
     # and left out of the rates, so they don't look like misses.
@@ -292,7 +292,7 @@ async def run_retrieval_stage(
 
 async def _retrieve_and_check(
     item: FinanceBenchItem,
-    client: object,
+    store: object,
     embedder: object,
     reranker: object,
     expander: object | None = None,
@@ -303,7 +303,7 @@ async def _retrieve_and_check(
     from rag_engine.retrieval.search import expand_to_neighbours
 
     ranked = await rank_chunks(
-        client=client,  # type: ignore[arg-type]
+        store=store,  # type: ignore[arg-type]
         query=item.question,
         company_name=item.company,
         top_n=20,
@@ -331,7 +331,7 @@ async def _retrieve_and_check(
         # Cut to k first, then add neighbours: the service's order. The other way
         # round, "top 5" would hold about twice the text the LLM really gets.
         sources[k] = await expand_to_neighbours(
-            client=client,  # type: ignore[arg-type]
+            store=store,  # type: ignore[arg-type]
             collection_name=settings.collection_name,
             results=ranked[:k],
         )
@@ -477,17 +477,16 @@ async def run_generation_stage(
 
 async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
     """Run a single question through the RAG pipeline."""
-    from qdrant_client import AsyncQdrantClient
-
     from rag_engine.retrieval.engine import retrieve
+    from rag_engine.store import create_store
 
     embedder, reranker = _retrieval_models()
-    client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
+    store = create_store()
 
     try:
         start = time.perf_counter()
         response = await retrieve(
-            client=client,
+            store=store,
             query=item.question,
             company_name=item.company,
             embedder=embedder,
@@ -507,7 +506,7 @@ async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
             retrieval_time_ms=elapsed_ms,
         )
     finally:
-        await client.close()
+        await store.close()
 
 
 async def run_rag_pipeline_cached(
@@ -703,6 +702,7 @@ async def run_eval(
             "query_expansion_enabled": settings.query_expansion_enabled,
             "expand_radius": settings.expand_radius,
             "rrf_dense_weight": settings.rrf_dense_weight,
+            "vector_store": settings.vector_store,
             "collection_name": settings.collection_name,
             "embedding_model": settings.embedding_model,
             "retrieval_top_k": settings.retrieval_top_k,

@@ -17,7 +17,7 @@ async def ingest(
     file: UploadFile,
     company_name: str = "",
 ) -> IngestResponse:
-    """Ingest a PDF file: parse → chunk → embed → store in Qdrant."""
+    """Ingest a PDF file: parse → chunk → embed → store."""
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
 
@@ -29,10 +29,10 @@ async def ingest(
         tmp_path = tmp.name
 
     try:
-        client = request.app.state.qdrant
+        store = request.app.state.store
         embedder = getattr(request.app.state, "embedder", None)
         document_id, chunks_created = await ingest_pdf(
-            client=client,
+            store=store,
             file_path=tmp_path,
             company_name=company_name,
             embedder=embedder,

@@ -1,10 +1,17 @@
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
+    # Where chunks are stored and searched. turbopuffer is a cloud service: the
+    # text of your documents and questions leaves this machine.
+    vector_store: Literal["qdrant", "turbopuffer"] = "qdrant"
     qdrant_host: str = "localhost"
     qdrant_port: int = 6333
+    turbopuffer_api_key: str = ""
+    turbopuffer_region: str = "aws-ca-central-1"
     log_level: str = "info"
 
     # Embedding models. Embedder auto-detects backend: the Voyage API for

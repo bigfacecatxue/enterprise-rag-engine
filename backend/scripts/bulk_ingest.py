@@ -7,12 +7,13 @@ import logging
 import time
 from pathlib import Path
 
-from qdrant_client import AsyncQdrantClient, models
+from qdrant_client import AsyncQdrantClient
 
 from rag_engine.config import settings
 from rag_engine.ingestion.embedder import Embedder
 from rag_engine.ingestion.parser import generate_document_id
 from rag_engine.ingestion.pipeline import ingest_pdf
+from rag_engine.store import QdrantStore
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -119,7 +120,7 @@ async def main() -> None:
 
         try:
             doc_id, n_chunks = await ingest_pdf(
-                client=client,
+                store=QdrantStore(client, embedder),
                 file_path=str(pdf_path),
                 company_name=company,
                 embedder=embedder,

@@ -113,7 +113,7 @@ Sources:
 | Flag | Description |
 |---|---|
 | `--company` | Filter results by company name |
-| `--collection` | Use a specific Qdrant collection (default: `documents`) |
+| `--collection` | Use a specific collection (default: `documents`) |
 | `--no-stream` | Wait for full answer instead of streaming |
 | `--no-sources` | Hide source citations |
 
@@ -144,13 +144,16 @@ All settings can be overridden via environment variables or a `.env` file in `ba
 
 | Variable | Default | Description |
 |---|---|---|
+| `VECTOR_STORE` | `qdrant` | `qdrant` (local) or `turbopuffer` (cloud: stores your documents' text) |
+| `TURBOPUFFER_API_KEY` | (required for `turbopuffer`) | turbopuffer API key |
+| `TURBOPUFFER_REGION` | `aws-ca-central-1` | turbopuffer region (Montreal) |
 | `QDRANT_HOST` | `localhost` | Qdrant server host |
 | `QDRANT_PORT` | `6333` | Qdrant server port |
 | `ANTHROPIC_API_KEY` | (required) | Anthropic API key for Claude |
 | `VOYAGE_API_KEY` | (required for `voyage-*`, `rerank-*`) | Voyage AI API key |
 | `EMBEDDING_MODEL` | `voyage-4-large` | Dense embedding model |
 | `LLM_MODEL` | `claude-sonnet-4-6` | Model for answer generation |
-| `COLLECTION_NAME` | `documents` | Default Qdrant collection |
+| `COLLECTION_NAME` | `documents` | Default collection |
 | `CHUNK_SIZE` | `2000` | Child chunk size (characters) |
 | `PARENT_CHUNK_SIZE` | `8000` | Parent chunk size (characters) |
 | `RETRIEVAL_TOP_K` | `50` | Candidates from hybrid search |
@@ -179,6 +182,7 @@ enterprise-rag-engine/
 │   │   ├── cli.py              # CLI (ingest + query commands)
 │   │   ├── config.py           # Settings (pydantic-settings)
 │   │   ├── main.py             # FastAPI app
+│   │   ├── store.py            # Vector store (Qdrant or turbopuffer)
 │   │   ├── api/routes/         # HTTP endpoints
 │   │   ├── ingestion/          # PDF parsing, chunking, embedding
 │   │   ├── retrieval/          # Search, reranking, query expansion

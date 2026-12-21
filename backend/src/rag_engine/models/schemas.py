@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 class HealthResponse(BaseModel):
     status: str
-    qdrant: str
+    vector_store: str
 
 
 # --- Ingestion schemas ---
@@ -27,7 +27,7 @@ class ChunkMetadata(BaseModel):
     parent_id: str | None = None
     content_type: str = "text"  # "text", "table", or "mixed"
     # Global child position within its document — used at retrieval time
-    # to fetch neighbours via Qdrant range filter (vector-DB-native parent
+    # to fetch neighbours with a range filter (vector-DB-native parent
     # expansion), so we don't store separate parent objects.
     sequence_index: int = 0
 

@@ -1,7 +1,7 @@
 """Tests for the parsed text cache layer."""
 
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -68,7 +68,7 @@ class TestPipelineCacheIntegration:
     @patch("rag_engine.ingestion.pipeline.generate_document_id")
     @patch("rag_engine.ingestion.pipeline.parse_pdf")
     async def test_cache_prevents_reparse(
-        self, mock_parse, mock_gen_id, mock_chunk, mock_settings, tmp_path
+        self, mock_parse, mock_gen_id, mock_chunk, mock_settings, mock_store, tmp_path
     ):
         from rag_engine.ingestion.pipeline import ingest_pdf
 
@@ -82,15 +82,12 @@ class TestPipelineCacheIntegration:
         mock_parse.return_value = ["Page 1 text."]
         mock_chunk.return_value = []
 
-        client = AsyncMock()
-        client.get_collections.return_value = MagicMock(collections=[])
-
         # First call: parses and caches
-        await ingest_pdf(client=client, file_path="/fake/test.pdf", embedder=MagicMock())
+        await ingest_pdf(store=mock_store, file_path="/fake/test.pdf", embedder=MagicMock())
         assert mock_parse.call_count == 1
 
         # Second call: should use cache, not parse again
-        await ingest_pdf(client=client, file_path="/fake/test.pdf", embedder=MagicMock())
+        await ingest_pdf(store=mock_store, file_path="/fake/test.pdf", embedder=MagicMock())
         assert mock_parse.call_count == 1  # still 1
 
     @pytest.mark.asyncio
@@ -99,7 +96,7 @@ class TestPipelineCacheIntegration:
     @patch("rag_engine.ingestion.pipeline.generate_document_id")
     @patch("rag_engine.ingestion.pipeline.parse_pdf")
     async def test_force_reparse_bypasses_cache(
-        self, mock_parse, mock_gen_id, mock_chunk, mock_settings, tmp_path
+        self, mock_parse, mock_gen_id, mock_chunk, mock_settings, mock_store, tmp_path
     ):
         from rag_engine.ingestion.pipeline import ingest_pdf
 
@@ -113,15 +110,12 @@ class TestPipelineCacheIntegration:
         mock_parse.return_value = ["Page 1 text."]
         mock_chunk.return_value = []
 
-        client = AsyncMock()
-        client.get_collections.return_value = MagicMock(collections=[])
-
         # First call: parses and caches
-        await ingest_pdf(client=client, file_path="/fake/test.pdf", embedder=MagicMock())
+        await ingest_pdf(store=mock_store, file_path="/fake/test.pdf", embedder=MagicMock())
 
         # Second call with force_reparse: should parse again
         await ingest_pdf(
-            client=client, file_path="/fake/test.pdf",
+            store=mock_store, file_path="/fake/test.pdf",
             embedder=MagicMock(), force_reparse=True,
         )
         assert mock_parse.call_count == 2
@@ -132,7 +126,7 @@ class TestPipelineCacheIntegration:
     @patch("rag_engine.ingestion.pipeline.generate_document_id")
     @patch("rag_engine.ingestion.pipeline.parse_pdf")
     async def test_cache_disabled_always_parses(
-        self, mock_parse, mock_gen_id, mock_chunk, mock_settings, tmp_path
+        self, mock_parse, mock_gen_id, mock_chunk, mock_settings, mock_store, tmp_path
     ):
         from rag_engine.ingestion.pipeline import ingest_pdf
 
@@ -145,9 +139,6 @@ class TestPipelineCacheIntegration:
         mock_parse.return_value = ["Page 1 text."]
         mock_chunk.return_value = []
 
-        client = AsyncMock()
-        client.get_collections.return_value = MagicMock(collections=[])
-
-        await ingest_pdf(client=client, file_path="/fake/test.pdf", embedder=MagicMock())
-        await ingest_pdf(client=client, file_path="/fake/test.pdf", embedder=MagicMock())
+        await ingest_pdf(store=mock_store, file_path="/fake/test.pdf", embedder=MagicMock())
+        await ingest_pdf(store=mock_store, file_path="/fake/test.pdf", embedder=MagicMock())
         assert mock_parse.call_count == 2

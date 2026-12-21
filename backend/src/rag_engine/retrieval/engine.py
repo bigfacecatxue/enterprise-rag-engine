@@ -7,8 +7,6 @@ import math
 from collections.abc import AsyncIterator
 from datetime import date
 
-from qdrant_client import AsyncQdrantClient
-
 from rag_engine.config import settings
 from rag_engine.ingestion.embedder import Embedder
 from rag_engine.llm.generator import AnswerGenerator
@@ -23,12 +21,13 @@ from rag_engine.models.schemas import (
 )
 from rag_engine.retrieval.expander import QueryExpander
 from rag_engine.retrieval.reranker import Reranker
-from rag_engine.retrieval.search import expand_to_neighbours, hybrid_search, list_filings
+from rag_engine.retrieval.search import expand_to_neighbours
 from rag_engine.retrieval.selector import FilingSelector
+from rag_engine.store import VectorStore
 
 
 async def rank_chunks(
-    client: AsyncQdrantClient,
+    store: VectorStore,
     query: str,
     collection_name: str = "",
     company_name: str = "",
@@ -68,7 +67,7 @@ async def rank_chunks(
     choose = selector.enabled and company_name and not (
         filing_type or fiscal_year or period_end_from or period_end_to
     )
-    filings = await list_filings(client, collection, company_name) if choose else []
+    filings = await store.list_filings(collection, company_name) if choose else []
 
     # The expanded query is only for search; reranking and selection use the original.
     expanded_query, picked = await asyncio.gather(
@@ -77,14 +76,12 @@ async def rank_chunks(
     )
 
     dense = embedder.embed_query(expanded_query)
-    sparse = embedder.embed_query_sparse(expanded_query)
 
     async def search(document_ids: list[str]) -> list[SearchResult]:
-        return await hybrid_search(
-            client=client,
-            collection_name=collection,
+        return await store.hybrid_search(
+            collection=collection,
+            query_text=expanded_query,
             dense_vector=dense,
-            sparse_vector=sparse,
             top_k=top_k or settings.retrieval_top_k,
             company_name=company_name,
             filing_type=filing_type,
@@ -148,7 +145,7 @@ def _mix(
 
 
 async def retrieve(
-    client: AsyncQdrantClient,
+    store: VectorStore,
     query: str,
     collection_name: str = "",
     company_name: str = "",
@@ -170,7 +167,7 @@ async def retrieve(
         generator = AnswerGenerator()
 
     ranked = await rank_chunks(
-        client=client,
+        store=store,
         query=query,
         collection_name=collection,
         company_name=company_name,
@@ -187,7 +184,7 @@ async def retrieve(
     )
 
     # Add the neighbouring chunks for richer context
-    sources = await expand_to_neighbours(client, collection, ranked)
+    sources = await expand_to_neighbours(store, collection, ranked)
 
     # Generate answer with original query
     answer = await generator.generate(query=query, sources=sources)
@@ -196,7 +193,7 @@ async def retrieve(
 
 
 async def retrieve_stream(
-    client: AsyncQdrantClient,
+    store: VectorStore,
     query: str,
     collection_name: str = "",
     company_name: str = "",
@@ -219,7 +216,7 @@ async def retrieve_stream(
             generator = AnswerGenerator()
 
         ranked = await rank_chunks(
-            client=client,
+            store=store,
             query=query,
             collection_name=collection,
             company_name=company_name,
@@ -236,7 +233,7 @@ async def retrieve_stream(
         )
 
         # Add the neighbouring chunks for richer context
-        sources = await expand_to_neighbours(client, collection, ranked)
+        sources = await expand_to_neighbours(store, collection, ranked)
 
         yield SSESourcesEvent(sources=sources)
 

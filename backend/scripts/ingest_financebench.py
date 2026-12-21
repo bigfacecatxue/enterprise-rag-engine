@@ -24,7 +24,8 @@ from rag_engine.ingestion.chunker import create_chunks
 from rag_engine.ingestion.embedder import Embedder
 from rag_engine.ingestion.filing import detect_filing
 from rag_engine.ingestion.parser import generate_document_id
-from rag_engine.ingestion.pipeline import ensure_collection, ingest_pdf
+from rag_engine.ingestion.pipeline import ingest_pdf
+from rag_engine.store import QdrantStore
 
 
 async def main(collection: str) -> None:
@@ -36,7 +37,8 @@ async def main(collection: str) -> None:
         host=settings.qdrant_host, port=settings.qdrant_port, timeout=60
     )
     embedder = Embedder()
-    await ensure_collection(client, collection, embedder.dense_dim)
+    store = QdrantStore(client, embedder)
+    await store.ensure_collection(collection, embedder.dense_dim)
 
     for n, (doc, company) in enumerate(sorted(companies.items()), 1):
         path = str(data_dir / "pdfs" / doc)
@@ -76,7 +78,7 @@ async def main(collection: str) -> None:
                 continue
 
         start = time.perf_counter()
-        _, chunks = await ingest_pdf(client, path, company, collection, embedder)
+        _, chunks = await ingest_pdf(store, path, company, collection, embedder)
         note = ", re-parsed" if stale else ""
         print(
             f"[{n}/{len(companies)}] {doc}: {chunks} chunks in "
