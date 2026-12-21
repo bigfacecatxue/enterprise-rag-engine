@@ -7,7 +7,7 @@ A retrieval-augmented generation (RAG) engine for querying financial documents (
 ```
 PDF ─→ Parse (pymupdf4llm) ─→ Chunk (table-aware, parent/child) ─→ Embed (dense + sparse) ─→ Qdrant
                                                                                                 │
-Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank ─→ Claude ─→ Answer
+Question ─→ Query Expansion + Filing Selection ─→ Hybrid Search (RRF) ─→ Rerank ─→ Claude ─→ Answer
 ```
 
 **Key components:**
@@ -15,7 +15,7 @@ Question ─→ Query Expansion ─→ Hybrid Search (RRF) ─→ Rerank ─→ 
 | Component | Description |
 |---|---|
 | **Ingestion** | PDF → markdown parsing, table-aware parent/child chunking, dense (Voyage, or a local model) + sparse (BM25) embeddings |
-| **Retrieval** | Hybrid search with Reciprocal Rank Fusion, reranking (Voyage, or a local cross-encoder), neighbouring-chunk expansion |
+| **Retrieval** | Hybrid search with Reciprocal Rank Fusion, filing selection by Claude, reranking (Voyage, or a local cross-encoder), neighbouring-chunk expansion |
 | **Generation** | Claude-powered answer generation with source citations, streaming support |
 | **Evaluation** | Evidence recall (text, source document, page), answer correctness, faithfulness, relevancy, precision and recall; Claude as judge, run on a Claude subscription via Claude Code |
 
@@ -132,7 +132,11 @@ You can also run the full FastAPI server:
 - `POST /query/stream` — Query with streaming SSE response
 - `GET /health` — Health check
 
-Queries can be limited with `company_name`, `filing_type` (e.g. `"10-K"`) and `fiscal_year` (the year the reporting period ends in). Type and year are read from each filing's first pages; documents ingested before this was added have neither, so these filters skip them.
+Queries can be limited with `company_name`, `filing_type` (e.g. `"10-K"`), `fiscal_year` (the year the reporting period ends in), and `period_end_from` / `period_end_to` (dates such as `"2023-01-31"`, inclusive). Type, year and period end date are read from each filing's first pages; documents ingested before a field was added don't have it, so its filter skips them. To add the fields without re-embedding, rerun `scripts/ingest_financebench.py` or re-ingest.
+
+Companies number fiscal years differently (Ulta calls the year ended January 28, 2023 "fiscal 2022"), so the period end date is the safer filter.
+
+**Filing selection.** When a query names a company and sets no other filter, Claude Haiku reads the question and that company's filing list (type and period end date) and picks the filings to search. 60% of the sources come from the picked filings and the rest from all of them, so a wrong pick can't hide the answer. On FinanceBench, evidence from the right filing reached the top 5 for 136 of 150 questions, up from 130. It adds one small Claude call per query, made at the same time as query expansion. Set `FILING_SELECTION_ENABLED=false` to turn it off.
 
 ## Configuration
 
@@ -153,6 +157,9 @@ All settings can be overridden via environment variables or a `.env` file in `ba
 | `RERANK_ENABLED` | `true` | Rerank candidates with `RERANK_MODEL` |
 | `RERANK_MODEL` | `rerank-3` | Voyage reranker, or a local cross-encoder |
 | `RERANK_TOP_N` | `5` | Sources sent to Claude, with or without reranking |
+| `FILING_SELECTION_ENABLED` | `true` | Let Claude pick the filings to search when a company is given |
+| `FILING_SELECTION_MODEL` | `claude-haiku-5-5` | Model that picks the filings |
+| `FILING_SELECTION_SHARE` | `0.6` | Share of sources taken from the picked filings |
 
 ## Running Tests
 

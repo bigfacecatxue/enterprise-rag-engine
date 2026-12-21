@@ -49,6 +49,16 @@ class Settings(BaseSettings):
     query_expansion_model: str = "claude-haiku-4-5"
     query_expansion_max_tokens: int = 256
 
+    # Filing selection: when a question names a company, Claude reads it and the
+    # company's filing list and picks where to look. Part of the results comes
+    # from the picked filings, the rest from all of them, so a wrong pick can't
+    # hide the answer. On FinanceBench this found more evidence in the right
+    # filing (129 to 135 of 150 in the top 5) and broke none.
+    filing_selection_enabled: bool = True
+    filing_selection_model: str = "claude-haiku-5-5"
+    filing_selection_max_tokens: int = 2048
+    filing_selection_share: float = Field(0.6, ge=0, le=1)
+
     # Retrieval
     collection_name: str = "documents"
     retrieval_top_k: int = 50

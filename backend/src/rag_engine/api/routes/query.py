@@ -19,6 +19,7 @@ async def query(request: Request, body: QueryRequest) -> QueryResponse:
     reranker = getattr(request.app.state, "reranker", None)
     generator = getattr(request.app.state, "generator", None)
     expander = getattr(request.app.state, "expander", None)
+    selector = getattr(request.app.state, "selector", None)
 
     return await retrieve(
         client=client,
@@ -27,12 +28,15 @@ async def query(request: Request, body: QueryRequest) -> QueryResponse:
         company_name=body.company_name,
         filing_type=body.filing_type,
         fiscal_year=body.fiscal_year,
+        period_end_from=body.period_end_from,
+        period_end_to=body.period_end_to,
         top_k=body.top_k,
         top_n=body.top_n,
         embedder=embedder,
         reranker=reranker,
         generator=generator,
         expander=expander,
+        selector=selector,
     )
 
 
@@ -44,6 +48,7 @@ async def query_stream(request: Request, body: QueryRequest) -> StreamingRespons
     reranker = getattr(request.app.state, "reranker", None)
     generator = getattr(request.app.state, "generator", None)
     expander = getattr(request.app.state, "expander", None)
+    selector = getattr(request.app.state, "selector", None)
 
     async def event_generator() -> AsyncIterator[str]:
         async for event in retrieve_stream(
@@ -53,12 +58,15 @@ async def query_stream(request: Request, body: QueryRequest) -> StreamingRespons
             company_name=body.company_name,
             filing_type=body.filing_type,
             fiscal_year=body.fiscal_year,
+            period_end_from=body.period_end_from,
+            period_end_to=body.period_end_to,
             top_k=body.top_k,
             top_n=body.top_n,
             embedder=embedder,
             reranker=reranker,
             generator=generator,
             expander=expander,
+            selector=selector,
         ):
             yield f"data: {event.model_dump_json()}\n\n"
 

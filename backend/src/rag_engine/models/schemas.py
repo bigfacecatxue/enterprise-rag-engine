@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -17,6 +18,8 @@ class ChunkMetadata(BaseModel):
     company_name: str = ""
     filing_type: str = ""  # "10-K", "10-Q", "8-K", "earnings", or "" if unknown
     fiscal_year: int | None = None
+    # When the reported period ended (for an 8-K, the event date)
+    period_end: date | None = None
     page_number: int = 0
     # Every page an expanded result covers (empty for a single chunk).
     page_numbers: list[int] = Field(default_factory=list)
@@ -68,6 +71,8 @@ class QueryRequest(BaseModel):
     company_name: str = ""
     filing_type: str = Field("", description='Only this type, e.g. "10-K" ("" = any)')
     fiscal_year: int = Field(0, ge=0, description="Only this fiscal year (0 = any)")
+    period_end_from: date | None = Field(None, description="Only periods ending on or after")
+    period_end_to: date | None = Field(None, description="Only periods ending on or before")
     collection: str = ""
 
 

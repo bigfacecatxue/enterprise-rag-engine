@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from rag_engine.models.schemas import SearchResult
     from rag_engine.retrieval.expander import QueryExpander
     from rag_engine.retrieval.reranker import Reranker
+    from rag_engine.retrieval.selector import FilingSelector
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,12 @@ def _eval_expander() -> QueryExpander:
     from rag_engine.retrieval.expander import QueryExpander
 
     return QueryExpander(client=_llm_client(), api_key=_NO_API_KEY, raise_on_error=True)
+
+
+def _eval_selector() -> FilingSelector:
+    from rag_engine.retrieval.selector import FilingSelector
+
+    return FilingSelector(client=_llm_client(), api_key=_NO_API_KEY, raise_on_error=True)
 
 
 @lru_cache(maxsize=1)
@@ -223,6 +230,7 @@ async def run_retrieval_stage(
 
     embedder, reranker = _retrieval_models()
     expander = _eval_expander()
+    selector = _eval_selector()
     client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
 
     results: list[RetrievalResult] = []
@@ -240,7 +248,7 @@ async def run_retrieval_stage(
             for item in batch:
                 try:
                     result = await _retrieve_and_check(
-                        item, client, embedder, reranker, expander
+                        item, client, embedder, reranker, expander, selector
                     )
                     results.append(result)
                 except UsageLimitError:
@@ -288,6 +296,7 @@ async def _retrieve_and_check(
     embedder: object,
     reranker: object,
     expander: object | None = None,
+    selector: object | None = None,
 ) -> RetrievalResult:
     """Retrieve sources for a question as the service does; check them for evidence."""
     from rag_engine.retrieval.engine import rank_chunks
@@ -301,6 +310,7 @@ async def _retrieve_and_check(
         embedder=embedder,  # type: ignore[arg-type]
         reranker=reranker,  # type: ignore[arg-type]
         expander=expander,  # type: ignore[arg-type]
+        selector=selector,  # type: ignore[arg-type]
     )
 
     def contains_evidence(sources: list[SearchResult]) -> bool:
@@ -484,6 +494,7 @@ async def run_rag_pipeline(item: FinanceBenchItem) -> RAGOutput:
             reranker=reranker,
             generator=_eval_generator(),
             expander=_eval_expander(),
+            selector=_eval_selector(),
         )
         elapsed_ms = (time.perf_counter() - start) * 1000
 

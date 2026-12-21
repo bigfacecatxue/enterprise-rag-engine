@@ -24,8 +24,7 @@ async def ensure_collection(
     """Create the Qdrant collection if it doesn't exist.
 
     Uses named vectors: 'dense' (`dense_dim`) + 'sparse' (BM25). Adds payload
-    indexes on `document_id` (keyword) and `sequence_index` (integer) so
-    neighbour-expansion range queries hit an index.
+    indexes for neighbour expansion and for the date filter.
 
     Raises ValueError if the collection was built for another vector size, before
     `ingest_pdf` deletes anything from it.
@@ -41,6 +40,7 @@ async def ensure_collection(
                 f"{settings.embedding_model} makes {dense_dim}. Ingest into a new "
                 "collection, or set EMBEDDING_MODEL to the model it was built with."
             )
+        await ensure_indexes(client, collection_name)
         return
 
     await client.create_collection(
@@ -58,17 +58,22 @@ async def ensure_collection(
         },
     )
 
-    # Indexes used by neighbour expansion in retrieval/search.expand_to_neighbours.
-    await client.create_payload_index(
-        collection_name=collection_name,
-        field_name="document_id",
-        field_schema=models.PayloadSchemaType.KEYWORD,
-    )
-    await client.create_payload_index(
-        collection_name=collection_name,
-        field_name="sequence_index",
-        field_schema=models.PayloadSchemaType.INTEGER,
-    )
+    await ensure_indexes(client, collection_name)
+
+
+async def ensure_indexes(client: AsyncQdrantClient, collection_name: str) -> None:
+    """Index the payload fields that filters use. Safe to repeat."""
+    # document_id and sequence_index: neighbour expansion and the filing list.
+    # period_end: the date filter (Qdrant compares dates only with an index).
+    fields = {
+        "document_id": models.PayloadSchemaType.KEYWORD,
+        "sequence_index": models.PayloadSchemaType.INTEGER,
+        "period_end": models.PayloadSchemaType.DATETIME,
+    }
+    for name, schema in fields.items():
+        await client.create_payload_index(
+            collection_name=collection_name, field_name=name, field_schema=schema
+        )
 
 
 async def delete_document(
@@ -190,6 +195,9 @@ def _chunk_payload(chunk: Chunk) -> dict:
         "company_name": chunk.metadata.company_name,
         "filing_type": chunk.metadata.filing_type,
         "fiscal_year": chunk.metadata.fiscal_year,
+        "period_end": (
+            chunk.metadata.period_end.isoformat() if chunk.metadata.period_end else None
+        ),
         "page_number": chunk.metadata.page_number,
         "chunk_type": chunk.metadata.chunk_type,
         "parent_id": chunk.metadata.parent_id,

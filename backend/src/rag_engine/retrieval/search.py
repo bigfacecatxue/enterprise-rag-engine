@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
+from datetime import date
 
 from qdrant_client import AsyncQdrantClient, models
 
@@ -21,11 +23,14 @@ async def hybrid_search(
     company_name: str = "",
     filing_type: str = "",
     fiscal_year: int = 0,
+    period_end_from: date | None = None,
+    period_end_to: date | None = None,
+    document_ids: Collection[str] = (),
 ) -> list[SearchResult]:
     """Perform hybrid search using Qdrant's prefetch + RRF fusion.
 
-    Filters to child chunks only, and to the company, filing type and fiscal
-    year if given.
+    Filters to child chunks only, and to whichever of the company, filing type,
+    fiscal year, period end dates (inclusive) and documents are given.
     """
     # Build filter conditions
     conditions: list[models.Condition] = [
@@ -44,6 +49,15 @@ async def hybrid_search(
         for key, value in filters.items()
         if value
     ]
+    if period_end_from or period_end_to:
+        conditions.append(models.FieldCondition(
+            key="period_end",
+            range=models.DatetimeRange(gte=period_end_from, lte=period_end_to),
+        ))
+    if document_ids:
+        conditions.append(models.FieldCondition(
+            key="document_id", match=models.MatchAny(any=list(document_ids))
+        ))
 
     query_filter = models.Filter(must=conditions)
 
@@ -74,30 +88,51 @@ async def hybrid_search(
         limit=top_k,
     )
 
-    search_results: list[SearchResult] = []
-    for point in results.points:
-        payload = point.payload or {}
-        search_results.append(
-            SearchResult(
-                chunk_id=str(point.id),
-                text=payload.get("text", ""),
-                score=point.score if point.score is not None else 0.0,
-                metadata=ChunkMetadata(
-                    document_id=payload.get("document_id", ""),
-                    source_file=payload.get("source_file", ""),
-                    company_name=payload.get("company_name", ""),
-                    filing_type=payload.get("filing_type", ""),
-                    fiscal_year=payload.get("fiscal_year"),
-                    page_number=payload.get("page_number", 0),
-                    chunk_type=payload.get("chunk_type", "child"),
-                    parent_id=payload.get("parent_id"),
-                    content_type=payload.get("content_type", "text"),
-                    sequence_index=payload.get("sequence_index", 0),
-                ),
-            )
+    return [
+        SearchResult(
+            chunk_id=str(point.id),
+            text=(point.payload or {}).get("text", ""),
+            score=point.score if point.score is not None else 0.0,
+            metadata=_metadata(point.payload or {}),
         )
+        for point in results.points
+    ]
 
-    return search_results
+
+def _metadata(payload: dict) -> ChunkMetadata:
+    return ChunkMetadata(
+        document_id=payload.get("document_id", ""),
+        source_file=payload.get("source_file", ""),
+        company_name=payload.get("company_name", ""),
+        filing_type=payload.get("filing_type", ""),
+        fiscal_year=payload.get("fiscal_year"),
+        period_end=payload.get("period_end"),
+        page_number=payload.get("page_number", 0),
+        chunk_type=payload.get("chunk_type", "child"),
+        parent_id=payload.get("parent_id"),
+        content_type=payload.get("content_type", "text"),
+        sequence_index=payload.get("sequence_index", 0),
+    )
+
+
+async def list_filings(
+    client: AsyncQdrantClient, collection_name: str, company_name: str
+) -> list[ChunkMetadata]:
+    """One entry per document of a company, read from its first chunk."""
+    points, _ = await client.scroll(
+        collection_name=collection_name,
+        scroll_filter=models.Filter(must=[
+            models.FieldCondition(key="company_name", match=models.MatchValue(value=company_name)),
+            models.FieldCondition(key="sequence_index", match=models.MatchValue(value=0)),
+        ]),
+        limit=1000,
+        with_payload=[
+            "document_id", "source_file", "company_name", "filing_type", "fiscal_year",
+            "period_end",
+        ],
+        with_vectors=False,
+    )
+    return [_metadata(p.payload or {}) for p in points]
 
 
 async def expand_to_neighbours(

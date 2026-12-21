@@ -118,3 +118,65 @@ async def test_reranker_runs_only_when_enabled(
 
     assert mock_reranker_cls.called is enabled
     assert ranked == (hits[::-1][:5] if enabled else hits[:5])
+
+
+def _hit(chunk_id: str, doc: str, score: float) -> SearchResult:
+    return SearchResult(
+        chunk_id=chunk_id, text=chunk_id, score=score,
+        metadata=ChunkMetadata(document_id=doc, source_file=f"{doc}.pdf"),
+    )
+
+
+def test_mix_keeps_the_share_in_every_top_k():
+    from rag_engine.retrieval.engine import _mix
+
+    picked = [_hit(f"p{i}", "a", 1) for i in range(10)]
+    everywhere = [_hit("p0", "a", 1)] + [_hit(f"o{i}", "b", 1) for i in range(10)]
+
+    ids = [r.chunk_id for r in _mix(picked, everywhere, 10, 0.6)]
+
+    # p0 is already used when its turn comes from the second list.
+    assert ids == ["p0", "p1", "o0", "p2", "o1", "p3", "p4", "o2", "p5", "o3"]
+    assert [r.chunk_id for r in _mix(picked[:1], everywhere, 3, 0.6)] == ["p0", "o0", "o1"]
+
+
+@pytest.mark.asyncio
+@patch("rag_engine.retrieval.engine.list_filings", new_callable=AsyncMock)
+@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
+async def test_picked_filings_get_their_share(
+    mock_search, mock_list, mock_embedder, mock_expander, monkeypatch
+):
+    monkeypatch.setattr("rag_engine.retrieval.engine.settings.rerank_enabled", False)
+    mock_list.return_value = [MagicMock(), MagicMock()]
+    selector = MagicMock(enabled=True)
+    selector.select.return_value = ["a"]
+    everywhere = [_hit(f"b{i}", "b", 0.9 - i / 100) for i in range(5)]
+    in_a = [_hit(f"a{i}", "a", 0.5 - i / 100) for i in range(5)]
+    mock_search.side_effect = lambda **kw: in_a if kw["document_ids"] else everywhere
+
+    ranked = await rank_chunks(
+        AsyncMock(), "Q?", company_name="ACME", top_n=5, embedder=mock_embedder,
+        reranker=None, expander=mock_expander, selector=selector,
+    )
+
+    assert [r.chunk_id for r in ranked] == ["a0", "a1", "b0", "a2", "b1"]
+    selector.select.assert_called_once_with("Q?", mock_list.return_value)
+
+
+@pytest.mark.asyncio
+@patch("rag_engine.retrieval.engine.list_filings", new_callable=AsyncMock)
+@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
+async def test_no_selection_when_the_user_filters(
+    mock_search, mock_list, mock_embedder, mock_expander, monkeypatch
+):
+    monkeypatch.setattr("rag_engine.retrieval.engine.settings.rerank_enabled", False)
+    selector = MagicMock(enabled=True)
+    mock_search.return_value = []
+
+    await rank_chunks(
+        AsyncMock(), "Q?", company_name="ACME", fiscal_year=2022, embedder=mock_embedder,
+        reranker=None, expander=mock_expander, selector=selector,
+    )
+
+    mock_list.assert_not_called()
+    selector.select.assert_not_called()

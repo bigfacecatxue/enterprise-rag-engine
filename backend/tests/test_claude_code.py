@@ -70,3 +70,15 @@ def test_works_as_an_anthropic_client():
             messages=[{"role": "user", "content": "q"}],
         )
     assert response.content[0].text == "answer"
+
+
+def test_structured_output_through_the_anthropic_interface():
+    schema = {"type": "object", "properties": {"filings": {"type": "array"}}}
+    with _cli({"structured_output": {"filings": [2]}}) as run:
+        response = ClaudeCodeClient().messages.create(
+            model="m", max_tokens=10, messages=[{"role": "user", "content": "q"}],
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+    assert json.loads(response.content[0].text) == {"filings": [2]}
+    cmd = run.call_args.args[0]
+    assert json.loads(cmd[cmd.index("--json-schema") + 1]) == schema

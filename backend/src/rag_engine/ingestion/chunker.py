@@ -257,7 +257,7 @@ def create_chunks(
     if not texts:
         return []
 
-    filing_type, fiscal_year = detect_filing(texts)
+    filing = detect_filing(texts)
 
     # Merge cross-page tables (keeping page start offsets) and segment into
     # typed blocks that remember where they sit in the merged text.
@@ -304,8 +304,9 @@ def create_chunks(
                 document_id=document_id,
                 source_file=source_file,
                 company_name=company_name,
-                filing_type=filing_type,
-                fiscal_year=fiscal_year,
+                filing_type=filing.filing_type,
+                fiscal_year=filing.fiscal_year,
+                period_end=filing.period_end,
                 page_number=page_num,
                 chunk_type="child",
                 parent_id=None,

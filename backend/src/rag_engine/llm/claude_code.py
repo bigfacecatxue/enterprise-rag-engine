@@ -69,13 +69,22 @@ class ClaudeCodeClient:
         model: str,
         messages: list[dict[str, Any]],
         system: str = "",
+        output_config: dict[str, Any] | None = None,
         **_ignored: Any,
     ) -> SimpleNamespace:
-        """Mimic ``Anthropic().messages.create`` for a single user message."""
+        """Mimic ``Anthropic().messages.create`` for a single user message.
+
+        Supports a JSON schema in ``output_config``, as structured outputs do.
+        """
         if len(messages) != 1:
             raise ClaudeCodeError("Only single-turn prompts are supported")
-        text = self.run(messages[0]["content"], model=model, system=system)
-        return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)])
+        fmt = (output_config or {}).get("format") or {}
+        schema = fmt.get("schema") if fmt.get("type") == "json_schema" else None
+        reply = self.run(messages[0]["content"], model=model, system=system, schema=schema)
+        text = reply if schema is None else json.dumps(reply)
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn"
+        )
 
     def run(
         self,

@@ -61,10 +61,15 @@ async def main(collection: str) -> None:
             stored = await client.count(collection, count_filter=this_doc)
             if stored.count == expected:
                 # Collections made before these fields existed need no re-embedding.
-                filing_type, fiscal_year = detect_filing(cached)
+                filing = detect_filing(cached)
+                period_end = filing.period_end.isoformat() if filing.period_end else None
                 await client.set_payload(
                     collection,
-                    {"filing_type": filing_type, "fiscal_year": fiscal_year},
+                    {
+                        "filing_type": filing.filing_type,
+                        "fiscal_year": filing.fiscal_year,
+                        "period_end": period_end,
+                    },
                     points=this_doc,
                 )
                 print(f"[{n}/{len(companies)}] {doc}: already ingested", flush=True)

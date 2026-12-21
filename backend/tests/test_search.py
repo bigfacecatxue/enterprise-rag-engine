@@ -262,3 +262,40 @@ async def test_hybrid_search_filters_by_filing_type_and_year():
         {"chunk_type": "child", "filing_type": "10-K", "fiscal_year": 2022},
         {"chunk_type": "child"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_filters_by_period_end_and_document():
+    from datetime import date
+
+    client = AsyncMock()
+    client.query_points.return_value = MagicMock(points=[])
+    vectors = {"dense_vector": [0.1], "sparse_vector": {"indices": [1], "values": [1.0]}}
+
+    await hybrid_search(
+        client, "c", **vectors,
+        period_end_from=date(2023, 1, 1), document_ids=["d1", "d2"],
+    )
+
+    prefetch = client.query_points.call_args.kwargs["prefetch"][0]
+    conditions = {c.key: c for c in prefetch.filter.must}
+    assert conditions["period_end"].range.gte == date(2023, 1, 1)
+    assert conditions["period_end"].range.lte is None
+    assert conditions["document_id"].match.any == ["d1", "d2"]
+
+
+@pytest.mark.asyncio
+async def test_list_filings_reads_first_chunk_of_each_document():
+    from rag_engine.retrieval.search import list_filings
+
+    client = AsyncMock()
+    client.scroll.return_value = ([MagicMock(payload={
+        "document_id": "d1", "source_file": "a.pdf", "company_name": "ACME",
+        "filing_type": "10-K", "fiscal_year": 2022, "period_end": "2022-12-31",
+    })], None)
+
+    filings = await list_filings(client, "c", "ACME")
+
+    assert [(f.document_id, str(f.period_end)) for f in filings] == [("d1", "2022-12-31")]
+    must = {c.key: c.match.value for c in client.scroll.call_args.kwargs["scroll_filter"].must}
+    assert must == {"company_name": "ACME", "sequence_index": 0}
