@@ -249,8 +249,8 @@ def create_chunks(
     """Create table-aware child chunks with global sequence indices.
 
     No parent objects are emitted: with the pseudo-parents strategy, parent
-    context is recovered at retrieval time by querying Qdrant for neighbours
-    of each reranked child within the same document (using `sequence_index`).
+    context is recovered at retrieval time by fetching the neighbours of each
+    reranked child within the same document (using `sequence_index`).
     """
     del parent_chunk_size  # pseudo-parents don't need a parent size
 

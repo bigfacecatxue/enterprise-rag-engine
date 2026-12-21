@@ -1,15 +1,10 @@
-from typing import Literal
-
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
-    # Where chunks are stored and searched. turbopuffer is a cloud service: the
-    # text of your documents and questions leaves this machine.
-    vector_store: Literal["qdrant", "turbopuffer"] = "qdrant"
-    qdrant_host: str = "localhost"
-    qdrant_port: int = 6333
+    # Chunks are stored and searched in turbopuffer, a cloud service: the text of
+    # your documents and questions leaves this machine.
     turbopuffer_api_key: str = ""
     turbopuffer_region: str = "aws-ca-central-1"
     log_level: str = "info"
@@ -19,7 +14,6 @@ class Settings(BaseSettings):
     # in its supported list (e.g. BAAI/bge-*), sentence-transformers for
     # HuggingFace finetunes (e.g. finance-tuned models if/when needed).
     embedding_model: str = "voyage-4-large"
-    sparse_model: str = "Qdrant/bm25"
     # "rerank-*" models use the Voyage API; others run here as cross-encoders.
     # Don't pair BAAI/bge-reranker-v2-m3 with Voyage embeddings: on FinanceBench
     # it makes their ranking worse.

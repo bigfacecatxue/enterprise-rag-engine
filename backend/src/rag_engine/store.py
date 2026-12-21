@@ -1,4 +1,4 @@
-"""Vector store: every database call the engine makes goes through here."""
+"""Vector store: every turbopuffer call the engine makes goes through here."""
 
 from __future__ import annotations
 
@@ -7,13 +7,11 @@ import logging
 import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import date
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
-from qdrant_client import AsyncQdrantClient, models
 from turbopuffer import AsyncTurbopuffer, NotFoundError
 
 from rag_engine.config import settings
-from rag_engine.ingestion.embedder import Embedder
 from rag_engine.models.schemas import Chunk, ChunkMetadata, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -27,69 +25,13 @@ class ChunkRange(NamedTuple):
     last: int
 
 
-class VectorStore(Protocol):
-    async def check(self) -> None:
-        """Raise if the database can't be reached."""
-
-    async def close(self) -> None: ...
-
-    async def ensure_collection(self, collection: str, dense_dim: int) -> None:
-        """Create the collection if needed.
-
-        Raises ValueError if it was built for another vector size.
-        """
-
-    async def upsert(
-        self,
-        collection: str,
-        chunks: Sequence[Chunk],
-        search_texts: Sequence[str],
-        dense_vectors: Sequence[list[float]],
-    ) -> None:
-        """Store chunks. `search_texts` is what keyword search sees of each one."""
-
-    async def delete_document(self, collection: str, document_id: str) -> None:
-        """Delete every chunk of a document."""
-
-    async def hybrid_search(
-        self,
-        collection: str,
-        query_text: str,
-        dense_vector: list[float],
-        top_k: int = 50,
-        company_name: str = "",
-        filing_type: str = "",
-        fiscal_year: int = 0,
-        period_end_from: date | None = None,
-        period_end_to: date | None = None,
-        document_ids: Collection[str] = (),
-    ) -> list[SearchResult]:
-        """Vector and keyword search, fused with RRF, best first.
-
-        Searches child chunks only, within whichever of the company, filing type,
-        fiscal year, period end dates (inclusive) and documents are given.
-        """
-
-    async def fetch_ranges(
-        self, collection: str, ranges: Sequence[ChunkRange]
-    ) -> list[list[SearchResult]]:
-        """The chunks of each range, in document order. Empty if a lookup failed."""
-
-    async def list_filings(self, collection: str, company_name: str) -> list[ChunkMetadata]:
-        """One entry per document of a company."""
-
-
 def create_store() -> VectorStore:
-    """The store selected by `settings.vector_store`."""
-    if settings.vector_store == "turbopuffer":
-        if not settings.turbopuffer_api_key:
-            raise ValueError("VECTOR_STORE=turbopuffer needs TURBOPUFFER_API_KEY")
-        return TurbopufferStore(AsyncTurbopuffer(
-            api_key=settings.turbopuffer_api_key, region=settings.turbopuffer_region
-        ))
-    return QdrantStore(
-        AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
-    )
+    """The store for the account and region in the settings."""
+    if not settings.turbopuffer_api_key:
+        raise ValueError("TURBOPUFFER_API_KEY is not set")
+    return VectorStore(AsyncTurbopuffer(
+        api_key=settings.turbopuffer_api_key, region=settings.turbopuffer_region
+    ))
 
 
 def _to_fields(chunk: Chunk) -> dict[str, Any]:
@@ -127,202 +69,9 @@ def _to_metadata(fields: dict[str, Any]) -> ChunkMetadata:
     )
 
 
-def _match(key: str, value: str | int) -> models.FieldCondition:
-    return models.FieldCondition(key=key, match=models.MatchValue(value=value))
-
-
-class QdrantStore:
-    """Named vectors "dense" and "sparse" (BM25), fused by Qdrant."""
-
-    def __init__(self, client: AsyncQdrantClient, embedder: Embedder | None = None) -> None:
-        self._client = client
-        # Only makes the sparse vectors; its dense model is never loaded.
-        self._embedder = embedder or Embedder()
-
-    async def check(self) -> None:
-        await self._client.get_collections()
-
-    async def close(self) -> None:
-        await self._client.close()
-
-    async def ensure_collection(self, collection: str, dense_dim: int) -> None:
-        existing = await self._client.get_collections()
-        if collection in [c.name for c in existing.collections]:
-            info = await self._client.get_collection(collection)
-            size = info.config.params.vectors["dense"].size  # type: ignore[index]
-            if size != dense_dim:
-                raise ValueError(
-                    f"Collection '{collection}' holds {size}-dimension vectors, but "
-                    f"{settings.embedding_model} makes {dense_dim}. Ingest into a new "
-                    "collection, or set EMBEDDING_MODEL to the model it was built with."
-                )
-        else:
-            await self._client.create_collection(
-                collection_name=collection,
-                vectors_config={
-                    "dense": models.VectorParams(
-                        size=dense_dim, distance=models.Distance.COSINE
-                    ),
-                },
-                sparse_vectors_config={
-                    "sparse": models.SparseVectorParams(modifier=models.Modifier.IDF),
-                },
-            )
-
-        # Safe to repeat. document_id and sequence_index: neighbour expansion and
-        # the filing list. period_end: Qdrant compares dates only with an index.
-        indexes = {
-            "document_id": models.PayloadSchemaType.KEYWORD,
-            "sequence_index": models.PayloadSchemaType.INTEGER,
-            "period_end": models.PayloadSchemaType.DATETIME,
-        }
-        for name, schema in indexes.items():
-            await self._client.create_payload_index(
-                collection_name=collection, field_name=name, field_schema=schema
-            )
-
-    async def upsert(
-        self,
-        collection: str,
-        chunks: Sequence[Chunk],
-        search_texts: Sequence[str],
-        dense_vectors: Sequence[list[float]],
-    ) -> None:
-        sparse_vectors = self._embedder.embed_sparse(list(search_texts))
-        await self._client.upsert(
-            collection_name=collection,
-            points=[
-                models.PointStruct(
-                    id=chunk.id,
-                    vector={"dense": dense, "sparse": models.SparseVector(**sparse)},
-                    payload=_to_fields(chunk),
-                )
-                for chunk, dense, sparse in zip(
-                    chunks, dense_vectors, sparse_vectors, strict=True
-                )
-            ],
-        )
-
-    async def delete_document(self, collection: str, document_id: str) -> None:
-        await self._client.delete(
-            collection_name=collection,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(must=[_match("document_id", document_id)])
-            ),
-        )
-
-    async def hybrid_search(
-        self,
-        collection: str,
-        query_text: str,
-        dense_vector: list[float],
-        top_k: int = 50,
-        company_name: str = "",
-        filing_type: str = "",
-        fiscal_year: int = 0,
-        period_end_from: date | None = None,
-        period_end_to: date | None = None,
-        document_ids: Collection[str] = (),
-    ) -> list[SearchResult]:
-        equals: dict[str, str | int] = {
-            "company_name": company_name,
-            "filing_type": filing_type,
-            "fiscal_year": fiscal_year,
-        }
-        must: list[models.Condition] = [
-            _match("chunk_type", "child"),
-            *(_match(key, value) for key, value in equals.items() if value),
-        ]
-        if period_end_from or period_end_to:
-            must.append(models.FieldCondition(
-                key="period_end",
-                range=models.DatetimeRange(gte=period_end_from, lte=period_end_to),
-            ))
-        if document_ids:
-            must.append(models.FieldCondition(
-                key="document_id", match=models.MatchAny(any=list(document_ids))
-            ))
-        query_filter = models.Filter(must=must)
-        sparse = self._embedder.embed_query_sparse(query_text)
-
-        response = await self._client.query_points(
-            collection_name=collection,
-            prefetch=[
-                models.Prefetch(
-                    query=dense_vector, using="dense", limit=top_k, filter=query_filter
-                ),
-                models.Prefetch(
-                    query=models.SparseVector(**sparse),
-                    using="sparse", limit=top_k, filter=query_filter,
-                ),
-            ],
-            # k=2 is Qdrant's default. Weights follow the prefetch order above.
-            query=models.RrfQuery(
-                rrf=models.Rrf(k=2, weights=[settings.rrf_dense_weight, 1.0])
-            ),
-            limit=top_k,
-        )
-        return [_to_result(point, point.score or 0.0) for point in response.points]
-
-    async def fetch_ranges(
-        self, collection: str, ranges: Sequence[ChunkRange]
-    ) -> list[list[SearchResult]]:
-        return list(await asyncio.gather(*(self._fetch_range(collection, r) for r in ranges)))
-
-    async def _fetch_range(self, collection: str, wanted: ChunkRange) -> list[SearchResult]:
-        try:
-            points, _ = await self._client.scroll(
-                collection_name=collection,
-                scroll_filter=models.Filter(must=[
-                    _match("document_id", wanted.document_id),
-                    models.FieldCondition(
-                        key="sequence_index",
-                        range=models.Range(gte=wanted.first, lte=wanted.last),
-                    ),
-                ]),
-                limit=wanted.last - wanted.first + 1,
-                with_payload=True,
-                with_vectors=False,
-            )
-        except Exception:
-            logger.warning("Failed to fetch %s", wanted, exc_info=True)
-            return []
-        return sorted(
-            (_to_result(point) for point in points),
-            key=lambda r: r.metadata.sequence_index,
-        )
-
-    async def list_filings(self, collection: str, company_name: str) -> list[ChunkMetadata]:
-        # Every document has exactly one first chunk.
-        points, _ = await self._client.scroll(
-            collection_name=collection,
-            scroll_filter=models.Filter(must=[
-                _match("company_name", company_name),
-                _match("sequence_index", 0),
-            ]),
-            limit=1000,
-            with_payload=[
-                "document_id", "source_file", "company_name", "filing_type", "fiscal_year",
-                "period_end",
-            ],
-            with_vectors=False,
-        )
-        return [_to_metadata(point.payload or {}) for point in points]
-
-
-def _to_result(point: models.ScoredPoint | models.Record, score: float = 0.0) -> SearchResult:
-    fields = point.payload or {}
-    return SearchResult(
-        chunk_id=str(point.id),
-        text=fields.get("text", ""),
-        score=score,
-        metadata=_to_metadata(fields),
-    )
-
-
 # What turbopuffer stores for each chunk, besides its ID and vector. "filterable"
 # costs storage, so it is only on where a filter uses the field.
-_TURBOPUFFER_FIELDS: dict[str, Any] = {
+_FIELDS: dict[str, Any] = {
     "text": {"type": "string", "filterable": False},
     "document_id": {"type": "string"},
     "source_file": {"type": "string", "filterable": False},
@@ -337,22 +86,27 @@ _TURBOPUFFER_FIELDS: dict[str, Any] = {
     "content_type": {"type": "string", "filterable": False},
     "sequence_index": {"type": "int"},
 }
-_TURBOPUFFER_MAX_QUERIES = 16  # per request
+_MAX_QUERIES = 16  # per request
 
 
-class TurbopufferStore:
-    """One namespace per collection, with vector and BM25 search fused by turbopuffer."""
+class VectorStore:
+    """One turbopuffer namespace per collection, with vector and keyword (BM25) search."""
 
     def __init__(self, client: AsyncTurbopuffer) -> None:
         self._client = client
 
     async def check(self) -> None:
+        """Raise if turbopuffer can't be reached or rejects the key."""
         await self._client.namespaces(page_size=1)
 
     async def close(self) -> None:
         await self._client.close()
 
     async def ensure_collection(self, collection: str, dense_dim: int) -> None:
+        """Create the collection if needed.
+
+        Raises ValueError if it was built for another vector size.
+        """
         namespace = self._client.namespace(collection)
         vector_type = f"[{dense_dim}]f32"
         try:
@@ -364,12 +118,11 @@ class TurbopufferStore:
                 schema={
                     "id": {"type": "uuid"},
                     "vector": {"type": vector_type, "ann": True},
-                    # The same rules as Qdrant/bm25, the model QdrantStore uses.
                     "search_text": {"type": "string", "full_text_search": {
                         "language": "english", "stemming": True, "remove_stopwords": True,
                         "k1": 1.2, "b": 0.75,
                     }},
-                    **_TURBOPUFFER_FIELDS,
+                    **_FIELDS,
                 },
             )
             return
@@ -387,6 +140,7 @@ class TurbopufferStore:
         search_texts: Sequence[str],
         dense_vectors: Sequence[list[float]],
     ) -> None:
+        """Store chunks. `search_texts` is what keyword search sees of each one."""
         await self._client.namespace(collection).write(
             distance_metric="cosine_distance",
             upsert_rows=[
@@ -398,7 +152,14 @@ class TurbopufferStore:
             ],
         )
 
+    async def delete_collection(self, collection: str) -> None:
+        """Delete a collection and everything in it, if it exists."""
+        namespace = self._client.namespace(collection)
+        if await namespace.exists():
+            await namespace.delete_all()
+
     async def delete_document(self, collection: str, document_id: str) -> None:
+        """Delete every chunk of a document."""
         await self._client.namespace(collection).write(
             delete_by_filter=("document_id", "Eq", document_id)
         )
@@ -416,6 +177,11 @@ class TurbopufferStore:
         period_end_to: date | None = None,
         document_ids: Collection[str] = (),
     ) -> list[SearchResult]:
+        """Vector and keyword search, fused with RRF, best first.
+
+        Searches child chunks only, within whichever of the company, filing type,
+        fiscal year, period end dates (inclusive) and documents are given.
+        """
         equals = {
             "company_name": company_name,
             "filing_type": filing_type,
@@ -452,7 +218,7 @@ class TurbopufferStore:
                     "rank_by": rank_by,
                     "filters": ("And", must),
                     "limit": top_k,
-                    "include_attributes": list(_TURBOPUFFER_FIELDS),
+                    "include_attributes": list(_FIELDS),
                 }
                 for rank_by in rankings
             ],
@@ -465,9 +231,10 @@ class TurbopufferStore:
     async def fetch_ranges(
         self, collection: str, ranges: Sequence[ChunkRange]
     ) -> list[list[SearchResult]]:
+        """The chunks of each range, in document order. Empty if a lookup failed."""
         batches = [
-            ranges[i : i + _TURBOPUFFER_MAX_QUERIES]
-            for i in range(0, len(ranges), _TURBOPUFFER_MAX_QUERIES)
+            ranges[i : i + _MAX_QUERIES]
+            for i in range(0, len(ranges), _MAX_QUERIES)
         ]
         fetched = await asyncio.gather(*(self._fetch_batch(collection, b) for b in batches))
         return [chunks for batch in fetched for chunks in batch]
@@ -485,7 +252,7 @@ class TurbopufferStore:
                         ("sequence_index", "Lte", r.last),
                     ]),
                     "limit": r.last - r.first + 1,
-                    "include_attributes": list(_TURBOPUFFER_FIELDS),
+                    "include_attributes": list(_FIELDS),
                 }
                 for r in ranges
             ])
@@ -495,6 +262,7 @@ class TurbopufferStore:
         return [[_row_to_result(row) for row in r.raw_rows or []] for r in response.results]
 
     async def list_filings(self, collection: str, company_name: str) -> list[ChunkMetadata]:
+        """One entry per document of a company."""
         # Every document has exactly one first chunk.
         first_chunks: Any = ("And", [
             ("company_name", "Eq", company_name), ("sequence_index", "Eq", 0),
@@ -512,9 +280,10 @@ class TurbopufferStore:
 
 
 def _words(text: str) -> str:
-    """Split words and numbers at punctuation, as Qdrant/bm25 does: "1,560" → "1 560".
+    """Split words and numbers at punctuation: "1,560" → "1 560".
 
-    Doing it here means keyword matching doesn't depend on turbopuffer's tokenizer.
+    Doing it here, for chunks and questions alike, means keyword matching doesn't
+    depend on how turbopuffer's tokenizer treats punctuation.
     """
     return " ".join(re.sub(r"[^\w]", " ", text).split())
 

@@ -12,7 +12,6 @@ from rag_engine.store import VectorStore
 @pytest.fixture(autouse=True)
 def no_api_keys(monkeypatch):
     """Tests never reach the real Voyage, Claude or turbopuffer APIs set up in .env."""
-    monkeypatch.setattr("rag_engine.config.settings.vector_store", "qdrant")
     monkeypatch.setattr("rag_engine.config.settings.turbopuffer_api_key", "")
     monkeypatch.setattr("rag_engine.config.settings.voyage_api_key", "")
     monkeypatch.setattr("rag_engine.config.settings.anthropic_api_key", "")
@@ -35,9 +34,9 @@ def mock_generator():
 
 
 @pytest.fixture
-def client(mock_store, mock_generator):
+def client(mock_store, mock_generator, monkeypatch):
+    monkeypatch.setattr("rag_engine.main.create_store", lambda: mock_store)
     with TestClient(app) as c:
-        app.state.store = mock_store
         app.state.generator = mock_generator
         yield c
 
@@ -56,9 +55,7 @@ def mock_embedder():
     embedder = MagicMock()
     embedder.dense_dim = 384
     embedder.embed_texts.return_value = [[0.1] * 384]
-    embedder.embed_sparse.return_value = [{"indices": [1, 2, 3], "values": [0.5, 0.3, 0.1]}]
     embedder.embed_query.return_value = [0.1] * 384
-    embedder.embed_query_sparse.return_value = {"indices": [1, 2, 3], "values": [0.5, 0.3, 0.1]}
     return embedder
 
 

@@ -5,8 +5,8 @@ A retrieval-augmented generation (RAG) engine for querying financial documents (
 ## Architecture
 
 ```
-PDF ─→ Parse (pymupdf4llm) ─→ Chunk (table-aware, parent/child) ─→ Embed (dense + sparse) ─→ Qdrant
-                                                                                                │
+PDF ─→ Parse (pymupdf4llm) ─→ Chunk (table-aware, parent/child) ─→ Embed ─→ turbopuffer
+                                                                                 │
 Question ─→ Query Expansion + Filing Selection ─→ Hybrid Search (RRF) ─→ Rerank ─→ Claude ─→ Answer
 ```
 
@@ -14,15 +14,15 @@ Question ─→ Query Expansion + Filing Selection ─→ Hybrid Search (RRF) �
 
 | Component | Description |
 |---|---|
-| **Ingestion** | PDF → markdown parsing, table-aware parent/child chunking, dense (Voyage, or a local model) + sparse (BM25) embeddings |
-| **Retrieval** | Hybrid search with Reciprocal Rank Fusion, filing selection by Claude, reranking (Voyage, or a local cross-encoder), neighbouring-chunk expansion |
+| **Ingestion** | PDF → markdown parsing, table-aware parent/child chunking, embeddings (Voyage, or a local model) |
+| **Retrieval** | Vector + keyword (BM25) search in turbopuffer with Reciprocal Rank Fusion, filing selection by Claude, reranking (Voyage, or a local cross-encoder), neighbouring-chunk expansion |
 | **Generation** | Claude-powered answer generation with source citations, streaming support |
 | **Evaluation** | Evidence recall (text, source document, page), answer correctness, faithfulness, relevancy, precision and recall; Claude as judge, run on a Claude subscription via Claude Code |
 
 ## Prerequisites
 
 - **Python 3.12+**
-- **Docker** (for Qdrant vector database)
+- **turbopuffer API key** (for the vector database; a paid cloud service)
 - **Anthropic API key** (for answer generation)
 - **Voyage AI API key** (for embeddings and reranking; not needed with local models)
 - [uv](https://docs.astral.sh/uv/) (recommended package manager)
@@ -36,15 +36,7 @@ git clone https://github.com/bigfacecatxue/enterprise-rag-engine.git
 cd enterprise-rag-engine
 ```
 
-### 2. Start Qdrant
-
-```bash
-docker compose up qdrant -d
-```
-
-This starts Qdrant on `localhost:6333`.
-
-### 3. Install dependencies
+### 2. Install dependencies
 
 ```bash
 cd backend
@@ -57,20 +49,23 @@ This installs all optional dependencies (ingestion, retrieval, LLM, eval). To in
 uv sync --extra ingestion --extra retrieval --extra llm
 ```
 
-### 4. Configure environment
+### 3. Configure environment
 
 Create a `.env` file in the `backend/` directory:
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...
 VOYAGE_API_KEY=pa-...
+TURBOPUFFER_API_KEY=tpuf_...
 ```
 
-With the default models, the text of your documents and questions is sent to Voyage AI. To embed and search on your machine, set `EMBEDDING_MODEL=BAAI/bge-small-en-v1.5` and `RERANK_ENABLED=false` instead of a Voyage key.
+The text of your documents is stored in turbopuffer's cloud, in Montreal unless you set `TURBOPUFFER_REGION`.
+
+With the default models, the text of your documents and questions is also sent to Voyage AI. To send nothing to Voyage, set `EMBEDDING_MODEL=BAAI/bge-small-en-v1.5` (it runs on your machine) and `RERANK_ENABLED=false` instead of a Voyage key.
 
 A collection only works with the embedding model it was built with. After changing `EMBEDDING_MODEL`, ingest into a new collection.
 
-### 5. Ingest documents
+### 4. Ingest documents
 
 Place your PDF files anywhere accessible, then run:
 
@@ -85,7 +80,7 @@ Place your PDF files anywhere accessible, then run:
 .venv/bin/python -m rag_engine ingest ./report.pdf --company "Company Name" --force-reparse
 ```
 
-### 6. Ask questions
+### 5. Ask questions
 
 ```bash
 .venv/bin/python -m rag_engine query --company "Company Name"
@@ -132,11 +127,11 @@ You can also run the full FastAPI server:
 - `POST /query/stream` — Query with streaming SSE response
 - `GET /health` — Health check
 
-Queries can be limited with `company_name`, `filing_type` (e.g. `"10-K"`), `fiscal_year` (the year the reporting period ends in), and `period_end_from` / `period_end_to` (dates such as `"2023-01-31"`, inclusive). Type, year and period end date are read from each filing's first pages; documents ingested before a field was added don't have it, so its filter skips them. To add the fields without re-embedding, rerun `scripts/ingest_financebench.py` or re-ingest.
+Queries can be limited with `company_name`, `filing_type` (e.g. `"10-K"`), `fiscal_year` (the year the reporting period ends in), and `period_end_from` / `period_end_to` (dates such as `"2023-01-31"`, inclusive). Type, year and period end date are read from each filing's first pages; documents ingested before a field was added don't have it, so its filter skips them. To add it, ingest the document again.
 
 Companies number fiscal years differently (Ulta calls the year ended January 28, 2023 "fiscal 2022"), so the period end date is the safer filter.
 
-**Filing selection.** When a query names a company and sets no other filter, Claude Haiku reads the question and that company's filing list (type and period end date) and picks the filings to search. 60% of the sources come from the picked filings and the rest from all of them, so a wrong pick can't hide the answer. On FinanceBench, evidence from the right filing reached the top 5 for 136 of 150 questions, up from 130. It adds one small Claude call per query, made at the same time as query expansion. Set `FILING_SELECTION_ENABLED=false` to turn it off.
+**Filing selection.** When a query names a company and sets no other filter, Claude Haiku reads the question and that company's filing list (type and period end date) and picks the filings to search. 60% of the sources come from the picked filings and the rest from all of them, so a wrong pick can't hide the answer. On FinanceBench, evidence from the right filing reached the top 5 for 136 of 150 questions, up from 130 (measured on Qdrant; 135 on turbopuffer). It adds one small Claude call per query, made at the same time as query expansion. Set `FILING_SELECTION_ENABLED=false` to turn it off.
 
 ## Configuration
 
@@ -144,11 +139,8 @@ All settings can be overridden via environment variables or a `.env` file in `ba
 
 | Variable | Default | Description |
 |---|---|---|
-| `VECTOR_STORE` | `qdrant` | `qdrant` (local) or `turbopuffer` (cloud: stores your documents' text) |
-| `TURBOPUFFER_API_KEY` | (required for `turbopuffer`) | turbopuffer API key |
+| `TURBOPUFFER_API_KEY` | (required) | turbopuffer API key |
 | `TURBOPUFFER_REGION` | `aws-ca-central-1` | turbopuffer region (Montreal) |
-| `QDRANT_HOST` | `localhost` | Qdrant server host |
-| `QDRANT_PORT` | `6333` | Qdrant server port |
 | `ANTHROPIC_API_KEY` | (required) | Anthropic API key for Claude |
 | `VOYAGE_API_KEY` | (required for `voyage-*`, `rerank-*`) | Voyage AI API key |
 | `EMBEDDING_MODEL` | `voyage-4-large` | Dense embedding model |
@@ -175,14 +167,13 @@ cd backend
 
 ```
 enterprise-rag-engine/
-├── docker-compose.yml          # Qdrant service
 ├── backend/
 │   ├── pyproject.toml
 │   ├── src/rag_engine/
 │   │   ├── cli.py              # CLI (ingest + query commands)
 │   │   ├── config.py           # Settings (pydantic-settings)
 │   │   ├── main.py             # FastAPI app
-│   │   ├── store.py            # Vector store (Qdrant or turbopuffer)
+│   │   ├── store.py            # Vector store (turbopuffer)
 │   │   ├── api/routes/         # HTTP endpoints
 │   │   ├── ingestion/          # PDF parsing, chunking, embedding
 │   │   ├── retrieval/          # Search, reranking, query expansion

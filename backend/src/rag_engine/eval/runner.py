@@ -702,7 +702,7 @@ async def run_eval(
             "query_expansion_enabled": settings.query_expansion_enabled,
             "expand_radius": settings.expand_radius,
             "rrf_dense_weight": settings.rrf_dense_weight,
-            "vector_store": settings.vector_store,
+            "vector_store": "turbopuffer",  # runs before 2026-12-21 used Qdrant
             "collection_name": settings.collection_name,
             "embedding_model": settings.embedding_model,
             "retrieval_top_k": settings.retrieval_top_k,

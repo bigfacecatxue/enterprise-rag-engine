@@ -23,10 +23,7 @@ async def _open_store():  # noqa: ANN202
         await store.check()
     except Exception as exc:
         await store.close()
-        print(f"ERROR: Cannot reach {settings.vector_store}: {exc}", file=sys.stderr)
-        if settings.vector_store == "qdrant":
-            print("Start it with: docker compose up qdrant -d", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(f"ERROR: Cannot reach turbopuffer: {exc}")
     return store
 
 
