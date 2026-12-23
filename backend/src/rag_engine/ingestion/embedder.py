@@ -1,4 +1,4 @@
-"""Embedding via FastEmbed (dense + sparse)."""
+"""Embeddings from FastEmbed, sentence-transformers or Voyage."""
 
 from __future__ import annotations
 
@@ -34,28 +34,30 @@ def strip_markdown_for_embedding(text: str) -> str:
 
 
 class Embedder:
-    """Dense + sparse embeddings.
+    """Dense embeddings.
 
-    Dense backend auto-detects: FastEmbed if the model is in its supported
-    list (e.g. BAAI/bge-*), otherwise falls back to sentence-transformers
+    The backend auto-detects: the Voyage API for "voyage-*" models,
+    FastEmbed if the model is in its supported list (e.g. BAAI/bge-*),
+    otherwise falls back to sentence-transformers
     (e.g. finance-tuned models like FinLang/finance-embeddings-investopedia).
-    Sparse always uses FastEmbed (BM25). All models lazy-load.
+    Models lazy-load.
     """
 
-    def __init__(
-        self,
-        dense_model: str = "",
-        sparse_model: str = "",
-    ) -> None:
+    def __init__(self, dense_model: str = "") -> None:
         self._dense_model_name = dense_model or settings.embedding_model
-        self._sparse_model_name = sparse_model or settings.sparse_model
         self._dense_model: object | None = None
-        self._dense_backend: str = ""  # "fastembed" or "st"
-        self._sparse_model: object | None = None
+        self._dense_backend: str = ""  # "voyage", "fastembed" or "st"
 
     def _load_dense(self) -> None:
         if self._dense_model is not None:
             return
+        if self._dense_model_name.startswith("voyage-"):
+            from rag_engine.ingestion.voyage import VoyageEmbeddings
+
+            self._dense_model = VoyageEmbeddings(self._dense_model_name)
+            self._dense_backend = "voyage"
+            return
+
         from fastembed import TextEmbedding
 
         supported = {m["model"] for m in TextEmbedding.list_supported_models()}
@@ -68,15 +70,23 @@ class Embedder:
             self._dense_model = SentenceTransformer(self._dense_model_name)
             self._dense_backend = "st"
 
-    def _load_sparse(self) -> None:
-        if self._sparse_model is None:
-            from fastembed import SparseTextEmbedding
+    @property
+    def dense_dim(self) -> int:
+        """Vector size of the dense model."""
+        self._load_dense()
+        if self._dense_backend == "voyage":
+            from rag_engine.ingestion.voyage import DIMENSION
 
-            self._sparse_model = SparseTextEmbedding(model_name=self._sparse_model_name)
+            return DIMENSION
+        if self._dense_backend == "fastembed":
+            return self._dense_model.embedding_size  # type: ignore[union-attr]
+        return self._dense_model.get_sentence_embedding_dimension()  # type: ignore[union-attr]
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts using the dense model."""
         self._load_dense()
+        if self._dense_backend == "voyage":
+            return self._dense_model.embed(texts, "document")  # type: ignore[union-attr]
         if self._dense_backend == "fastembed":
             embeddings = list(self._dense_model.embed(texts))  # type: ignore[union-attr]
             return [
@@ -87,24 +97,11 @@ class Embedder:
         )
         return embs.tolist()
 
-    def embed_sparse(self, texts: list[str]) -> list[dict]:
-        """Embed a batch of texts using the sparse model.
-
-        Returns list of dicts with 'indices' and 'values' keys.
-        """
-        self._load_sparse()
-        results = list(self._sparse_model.embed(texts))  # type: ignore[union-attr]
-        sparse_vectors = []
-        for r in results:
-            sparse_vectors.append({
-                "indices": r.indices.tolist(),
-                "values": r.values.tolist(),
-            })
-        return sparse_vectors
-
     def embed_query(self, text: str) -> list[float]:
         """Embed a single query using the dense model."""
         self._load_dense()
+        if self._dense_backend == "voyage":
+            return self._dense_model.embed([text], "query")[0]  # type: ignore[union-attr]
         if self._dense_backend == "fastembed":
             embeddings = list(self._dense_model.query_embed(text))  # type: ignore[union-attr]
             e = embeddings[0]
@@ -113,13 +110,3 @@ class Embedder:
             text, normalize_embeddings=True, show_progress_bar=False,
         )
         return emb.tolist()
-
-    def embed_query_sparse(self, text: str) -> dict:
-        """Embed a single query using the sparse model."""
-        self._load_sparse()
-        results = list(self._sparse_model.query_embed(text))  # type: ignore[union-attr]
-        r = results[0]
-        return {
-            "indices": r.indices.tolist(),
-            "values": r.values.tolist(),
-        }

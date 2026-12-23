@@ -42,8 +42,8 @@ def test_parse_pdf_returns_texts(mock_to_md):
 
 
 @patch("pymupdf4llm.to_markdown")
-def test_parse_pdf_filters_empty(mock_to_md):
-    """parse_pdf should skip pages with only whitespace."""
+def test_parse_pdf_without_any_text(mock_to_md):
+    """A PDF with no text at all yields no pages."""
     from rag_engine.ingestion.parser import parse_pdf
 
     mock_to_md.return_value = [
@@ -53,3 +53,12 @@ def test_parse_pdf_filters_empty(mock_to_md):
     result = parse_pdf("/fake/path.pdf")
 
     assert result == []
+
+
+@patch("pymupdf4llm.to_markdown")
+def test_parse_pdf_keeps_blank_pages_in_position(mock_to_md):
+    """Dropping a blank page would shift every later citation."""
+    from rag_engine.ingestion.parser import parse_pdf
+
+    mock_to_md.return_value = [{"text": "one"}, {"text": ""}, {"text": "three"}]
+    assert parse_pdf("/fake/path.pdf") == ["one", "", "three"]

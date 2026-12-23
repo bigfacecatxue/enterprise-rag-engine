@@ -12,8 +12,6 @@ from rag_engine.eval.models import (
     MetricScores,
     ParsingResult,
     RAGOutput,
-    RetrievalResult,
-    StageReport,
 )
 from rag_engine.eval.runner import (
     GENERATION_GATE_THRESHOLD,
@@ -22,7 +20,6 @@ from rag_engine.eval.runner import (
     load_dataset,
     run_generation_stage,
     run_parsing_stage,
-    run_retrieval_stage,
 )
 
 
@@ -230,8 +227,14 @@ def test_parsing_stage_gate_failure(tmp_path: Path):
 # --- Retrieval evidence checking tests ---
 
 
+def _same_order_reranker() -> MagicMock:
+    reranker = MagicMock()
+    reranker.rerank.side_effect = lambda query, results, top_n: results[:top_n]
+    return reranker
+
+
 @pytest.mark.asyncio
-async def test_retrieval_evidence_found_across_chunks():
+async def test_retrieval_evidence_found_across_chunks(mock_store):
     """Evidence spanning multiple chunks should be found via concatenation."""
     from rag_engine.eval.runner import _retrieve_and_check
 
@@ -261,20 +264,17 @@ async def test_retrieval_evidence_found_across_chunks():
         mock_result.text = text
         mock_results.append(mock_result)
 
-    mock_client = MagicMock()
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [1.0]}
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = mock_results
 
-    mock_search = AsyncMock(return_value=mock_results)
+    mock_store.hybrid_search.return_value = mock_results
     mock_expand = AsyncMock(return_value=mock_results)
-    with (
-        patch("rag_engine.retrieval.search.hybrid_search", mock_search),
-        patch("rag_engine.retrieval.search.expand_to_neighbours", mock_expand),
-    ):
-        result = await _retrieve_and_check(item, mock_client, mock_embedder, mock_reranker)
+    with patch("rag_engine.retrieval.search.expand_to_neighbours", mock_expand):
+        result = await _retrieve_and_check(
+            item, mock_store, mock_embedder, mock_reranker, MagicMock()
+        )
 
     # Evidence spans 3 chunks — concatenation should find it
     assert result.pass_at_5 is True
@@ -283,7 +283,7 @@ async def test_retrieval_evidence_found_across_chunks():
 
 
 @pytest.mark.asyncio
-async def test_retrieval_passes_company_name_filter():
+async def test_retrieval_passes_company_name_filter(mock_store):
     """Retrieval eval should pass company_name to hybrid_search."""
     item = FinanceBenchItem(
         question_id="q1",
@@ -297,20 +297,18 @@ async def test_retrieval_passes_company_name_filter():
     mock_results = [MagicMock(text="Revenue was $1B")] * 20
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [1.0]}
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = mock_results
 
-    mock_search = AsyncMock(return_value=mock_results)
+    mock_store.hybrid_search.return_value = mock_results
     mock_expand = AsyncMock(return_value=mock_results)
-    with (
-        patch("rag_engine.retrieval.search.hybrid_search", mock_search),
-        patch("rag_engine.retrieval.search.expand_to_neighbours", mock_expand),
-    ):
-        await _retrieve_and_check(item, MagicMock(), mock_embedder, mock_reranker)
+    with patch("rag_engine.retrieval.search.expand_to_neighbours", mock_expand):
+        await _retrieve_and_check(
+            item, mock_store, mock_embedder, mock_reranker, MagicMock()
+        )
 
     # Verify company_name was passed through
-    call_kwargs = mock_search.call_args[1]
+    call_kwargs = mock_store.hybrid_search.call_args[1]
     assert call_kwargs["company_name"] == "APPLE"
 
 
@@ -439,3 +437,107 @@ async def test_generation_stage_gate_failure():
     assert report.gate_passed is False
     assert report.gate_threshold == GENERATION_GATE_THRESHOLD
     assert report.gate_value < GENERATION_GATE_THRESHOLD
+
+
+@pytest.mark.asyncio
+async def test_generation_errors_are_reported_and_excluded_from_averages():
+    items = [FinanceBenchItem(question_id=q, question=q, answer="A") for q in ("q1", "q2")]
+
+    async def pipeline(item):
+        if item.question_id == "q2":
+            raise RuntimeError("store down")
+        return RAGOutput(question_id="q1", question="q1", generated_answer="A")
+
+    with (
+        patch("rag_engine.eval.runner.run_rag_pipeline", side_effect=pipeline),
+        patch("rag_engine.eval.runner.MetricEvaluator") as evaluator,
+    ):
+        evaluator.return_value.evaluate.return_value = MetricScores(
+            correctness="correct", faithfulness=0.9
+        )
+        results, report = await run_generation_stage(items, concurrency=1)
+
+    assert len(results) == 2
+    assert "store down" in results[1].metrics.errors["pipeline"]
+    assert report.metric_averages["correct_rate"] == 1.0
+    assert report.metric_averages["avg_faithfulness"] == 0.9
+    assert report.metric_averages["errors"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_file", "pages", "source_ok", "page_ok"),
+    [
+        ("data/pdfs/acme_2022.pdf", [4, 5], True, True),
+        ("data/pdfs/acme_2022.pdf", [9], True, False),
+        ("data/pdfs/acme_2021.pdf", [5], False, False),  # right words, wrong filing
+    ],
+)
+async def test_retrieval_checks_source_document_and_page(
+    source_file, pages, source_ok, page_ok, mock_store
+):
+    from rag_engine.eval.runner import _retrieve_and_check
+    from rag_engine.models.schemas import ChunkMetadata, SearchResult
+
+    item = FinanceBenchItem(
+        question_id="q1", question="Revenue?", answer="$1B", evidence_text="Revenue was $1B",
+        evidence_pages=[5], source_doc="acme_2022.pdf",
+    )
+    hit = SearchResult(
+        chunk_id="c", text="Revenue was $1B", score=1.0,
+        metadata=ChunkMetadata(document_id="d", source_file=source_file, page_numbers=pages),
+    )
+    mock_store.hybrid_search.return_value = [hit]
+    with patch(
+        "rag_engine.retrieval.search.expand_to_neighbours", AsyncMock(return_value=[hit])
+    ):
+        result = await _retrieve_and_check(
+            item, mock_store, MagicMock(), _same_order_reranker(), MagicMock()
+        )
+
+    assert result.pass_at_5 is True
+    assert result.source_at_5 is source_ok
+    assert result.page_at_5 is page_ok
+
+
+def test_row_to_item_reads_id_and_one_indexed_pages():
+    from rag_engine.eval.download import row_to_item
+
+    item = row_to_item({
+        "financebench_id": "fb_1", "question": "Q", "answer": "A", "company": "ACME",
+        "doc_name": "ACME_2022_10K", "doc_type": "10k",
+        "evidence": [
+            {"evidence_text": "x", "evidence_page_num": 59},
+            {"evidence_text": "y", "evidence_page_num": 47},
+        ],
+    })
+    assert item["question_id"] == "fb_1"
+    assert item["evidence_pages"] == [48, 60]
+    assert item["source_doc"] == "ACME_2022_10K.pdf"
+
+
+@pytest.mark.asyncio
+async def test_retrieval_cuts_to_k_before_adding_neighbours(mock_store):
+    """Same order as the service, so "top 5" means the 5 chunks users get."""
+    from rag_engine.eval.runner import _retrieve_and_check
+    from rag_engine.models.schemas import ChunkMetadata, SearchResult
+
+    item = FinanceBenchItem(
+        question_id="q1", question="Q?", answer="A", evidence_text="", source_doc="a.pdf",
+    )
+    hits = [
+        SearchResult(
+            chunk_id=str(i), text="t", score=1.0,
+            metadata=ChunkMetadata(document_id="d", source_file="a.pdf"),
+        )
+        for i in range(50)
+    ]
+    expand = AsyncMock(side_effect=lambda store, collection_name, results: results)
+    mock_store.hybrid_search.return_value = hits
+    with patch("rag_engine.retrieval.search.expand_to_neighbours", expand):
+        result = await _retrieve_and_check(
+            item, mock_store, MagicMock(), _same_order_reranker(), MagicMock()
+        )
+
+    assert [len(c.kwargs["results"]) for c in expand.call_args_list] == [5, 10, 20]
+    assert len(result.retrieved_chunks) == 5

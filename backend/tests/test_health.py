@@ -3,13 +3,13 @@ def test_health_endpoint(client):
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"
-    assert data["qdrant"] == "connected"
+    assert data["vector_store"] == "connected"
 
 
-def test_health_qdrant_disconnected(client, mock_qdrant):
-    mock_qdrant.get_collections.side_effect = Exception("Connection refused")
+def test_health_store_disconnected(client, mock_store):
+    mock_store.check.side_effect = Exception("Connection refused")
     response = client.get("/health")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "degraded"
-    assert data["qdrant"] == "disconnected"
+    assert data["vector_store"] == "disconnected"

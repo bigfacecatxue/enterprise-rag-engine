@@ -1,7 +1,7 @@
 """Tests for streaming SSE responses."""
 
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -71,16 +71,14 @@ async def test_generate_stream_api_error_yields_fallback():
 
 
 @pytest.mark.asyncio
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
-async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_search):
+async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_store):
     """retrieve_stream should yield sources event, answer chunks, then done."""
-    mock_search.return_value = [
+    mock_store.hybrid_search.return_value = [
         _make_result("c1", "Revenue was $1B."),
     ]
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = [_make_result("c1", "Revenue was $1B.")]
@@ -97,11 +95,9 @@ async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_search)
     mock_expander = MagicMock()
     mock_expander.expand.side_effect = lambda q: q
 
-    client = AsyncMock()
-
     events = []
     async for event in retrieve_stream(
-        client=client,
+        store=mock_store,
         query="What was revenue?",
         embedder=mock_embedder,
         reranker=mock_reranker,
@@ -120,23 +116,19 @@ async def test_retrieve_stream_yields_sources_then_chunks_then_done(mock_search)
 
 
 @pytest.mark.asyncio
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
-async def test_retrieve_stream_error_yields_error_event(mock_search):
+async def test_retrieve_stream_error_yields_error_event(mock_store):
     """On exception, retrieve_stream should yield an error event."""
-    mock_search.side_effect = RuntimeError("Search failed")
+    mock_store.hybrid_search.side_effect = RuntimeError("Search failed")
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_expander = MagicMock()
     mock_expander.expand.side_effect = lambda q: q
 
-    client = AsyncMock()
-
     events = []
     async for event in retrieve_stream(
-        client=client,
+        store=mock_store,
         query="Q?",
         embedder=mock_embedder,
         expander=mock_expander,
@@ -151,14 +143,12 @@ async def test_retrieve_stream_error_yields_error_event(mock_search):
 # --- Route integration tests ---
 
 
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
-def test_stream_route_returns_sse(mock_search, client):
+def test_stream_route_returns_sse(client, mock_store):
     """POST /query/stream should return text/event-stream content type."""
-    mock_search.return_value = [_make_result("c1", "Revenue was $1B.")]
+    mock_store.hybrid_search.return_value = [_make_result("c1", "Revenue was $1B.")]
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = [_make_result("c1", "Revenue was $1B.")]
@@ -172,14 +162,12 @@ def test_stream_route_returns_sse(mock_search, client):
     assert "text/event-stream" in response.headers["content-type"]
 
 
-@patch("rag_engine.retrieval.engine.hybrid_search", new_callable=AsyncMock)
-def test_stream_route_event_format(mock_search, client):
+def test_stream_route_event_format(client, mock_store):
     """Each SSE line should follow 'data: {json}' format."""
-    mock_search.return_value = [_make_result("c1", "Revenue was $1B.")]
+    mock_store.hybrid_search.return_value = [_make_result("c1", "Revenue was $1B.")]
 
     mock_embedder = MagicMock()
     mock_embedder.embed_query.return_value = [0.1] * 384
-    mock_embedder.embed_query_sparse.return_value = {"indices": [1], "values": [0.5]}
 
     mock_reranker = MagicMock()
     mock_reranker.rerank.return_value = [_make_result("c1", "Revenue was $1B.")]

@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
+from bisect import bisect_right
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from rag_engine.ingestion.filing import detect_filing
 from rag_engine.models.schemas import Chunk, ChunkMetadata
 
 
@@ -25,25 +27,83 @@ def _deterministic_uuid(seed: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _merge_cross_page_tables(pages: list[str]) -> str:
-    """Join pages, merging tables that span page boundaries."""
+def _merge_pages(pages: list[str]) -> tuple[str, list[int]]:
+    """Join pages, merging tables that span page boundaries.
+
+    Returns ``(full_text, page_starts)`` where ``page_starts[i]`` is the
+    character offset in ``full_text`` at which page ``i`` begins. Page
+    boundaries survive table merging, so a chunk can be mapped back to its
+    true page with :func:`_page_for_offset`.
+    """
     if not pages:
-        return ""
-    merged_parts: list[str] = []
-    for page in pages:
-        if not merged_parts:
-            merged_parts.append(page)
+        return "", []
+    parts: list[str] = []
+    # Per merged part: (offset within the part, page index) for each page
+    # whose text starts inside it.
+    part_pages: list[list[tuple[int, int]]] = []
+    for i, page in enumerate(pages):
+        if parts and not page.strip():
+            # A blank page holds no text, but must still count as a page. It
+            # starts where the previous text ends, so nothing maps to it.
+            part_pages[-1].append((len(parts[-1].rstrip()), i))
             continue
-        prev = merged_parts[-1]
-        prev_lines = prev.rstrip().split("\n")
-        curr_lines = page.lstrip().split("\n")
-        prev_ends_table = bool(prev_lines and prev_lines[-1].strip().startswith("|"))
-        curr_starts_table = bool(curr_lines and curr_lines[0].strip().startswith("|"))
-        if prev_ends_table and curr_starts_table:
-            merged_parts[-1] = prev.rstrip() + "\n" + page.lstrip()
-        else:
-            merged_parts.append(page)
-    return "\n\n".join(merged_parts)
+        if parts:
+            prev = parts[-1]
+            prev_lines = prev.rstrip().split("\n")
+            curr_lines = page.lstrip().split("\n")
+            prev_ends_table = bool(prev_lines and prev_lines[-1].strip().startswith("|"))
+            curr_starts_table = bool(curr_lines and curr_lines[0].strip().startswith("|"))
+            if prev_ends_table and curr_starts_table:
+                head = prev.rstrip() + "\n"
+                part_pages[-1].append((len(head), i))
+                parts[-1] = head + page.lstrip()
+                continue
+        parts.append(page)
+        part_pages.append([(0, i)])
+
+    page_starts = [0] * len(pages)
+    offset = 0
+    for part, rel_pages in zip(parts, part_pages, strict=True):
+        for rel, idx in rel_pages:
+            page_starts[idx] = offset + rel
+        offset += len(part) + 2  # "\n\n" join separator
+    return "\n\n".join(parts), page_starts
+
+
+def _merge_cross_page_tables(pages: list[str]) -> str:
+    """Join pages, merging tables that span page boundaries (text only)."""
+    return _merge_pages(pages)[0]
+
+
+def _page_for_offset(page_starts: list[int], offset: int) -> int:
+    """Map a character offset in the merged text to a 1-indexed page number."""
+    if not page_starts:
+        return 1
+    return max(0, bisect_right(page_starts, offset) - 1) + 1
+
+
+def _locate(full_text: str, needle: str, cursor: int) -> int:
+    """Return the offset of `needle` in `full_text` at or after `cursor`.
+
+    Called once per child chunk, in document order, with `cursor` set to the
+    previous chunk's offset. Must never return a negative value: when the
+    exact needle is not found (the splitter may have normalised whitespace
+    at the edges), fall back gracefully rather than failing ingestion.
+    """
+    pos = full_text.find(needle, cursor)
+    if pos >= 0:
+        return pos
+    # The splitter strips whitespace at piece edges, so the interior of the
+    # piece is usually still verbatim: retry with a shorter prefix. Guard the
+    # prefix length so a tiny needle (e.g. a one-cell table row) cannot match
+    # some unrelated earlier occurrence and drag the page backwards.
+    prefix = needle.strip()[:100]
+    if len(prefix) >= 20:
+        pos = full_text.find(prefix, cursor)
+        if pos >= 0:
+            return pos
+    # Give up: stay on the previous chunk's page and keep moving forward.
+    return cursor
 
 
 # ---------------------------------------------------------------------------
@@ -57,52 +117,68 @@ def _is_table_line(line: str) -> bool:
     return bool(stripped) and stripped.startswith("|") and stripped.endswith("|")
 
 
-def _segment_blocks(text: str) -> list[tuple[str, str]]:
-    """Split text into (content, type) blocks where type is 'text' or 'table'.
+def _flush_block(
+    lines: list[str], block_type: str, start: int, out: list[tuple[str, str, int]]
+) -> None:
+    """Append (stripped_text, type, absolute_start_offset) if non-empty."""
+    joined = "\n".join(lines)
+    block_text = joined.strip()
+    if block_text:
+        lead = len(joined) - len(joined.lstrip())
+        out.append((block_text, block_type, start + lead))
 
-    Table blocks are enriched with preceding heading/text context so that
-    table chunks carry enough semantic information for embedding.
+
+def _segment_blocks_with_offsets(text: str) -> list[tuple[str, str, int]]:
+    """Split text into (content, type, start_offset) blocks.
+
+    ``type`` is 'text' or 'table'. ``start_offset`` is the absolute offset in
+    ``text`` of the block's own content; for table blocks it points at the
+    table itself, not at the heading context that gets prepended below.
     """
-    lines = text.split("\n")
-    raw_blocks: list[tuple[str, str]] = []
+    raw_blocks: list[tuple[str, str, int]] = []
     current_lines: list[str] = []
     current_type: str | None = None
+    current_start = 0
+    line_offset = 0
 
-    for line in lines:
+    for line in text.split("\n"):
         line_type = "table" if _is_table_line(line) else "text"
 
         if current_type is None:
             current_type = line_type
+            current_start = line_offset
 
         if line_type != current_type and current_lines:
-            block_text = "\n".join(current_lines).strip()
-            if block_text:
-                raw_blocks.append((block_text, current_type))
+            _flush_block(current_lines, current_type, current_start, raw_blocks)
             current_lines = []
             current_type = line_type
+            current_start = line_offset
 
         current_lines.append(line)
+        line_offset += len(line) + 1  # +1 for the "\n" split on
 
     if current_lines and current_type is not None:
-        block_text = "\n".join(current_lines).strip()
-        if block_text:
-            raw_blocks.append((block_text, current_type))
+        _flush_block(current_lines, current_type, current_start, raw_blocks)
 
     # Enrich table blocks with preceding text context (headings, labels)
-    blocks: list[tuple[str, str]] = []
+    blocks: list[tuple[str, str, int]] = []
     last_text_context = ""
-    for content, block_type in raw_blocks:
+    for content, block_type, start in raw_blocks:
         if block_type == "text":
             # Keep trailing lines as context for the next table block
             context_lines = content.strip().split("\n")
             last_text_context = "\n".join(context_lines[-3:])
-            blocks.append((content, "text"))
+            blocks.append((content, "text", start))
+        elif last_text_context:
+            blocks.append((last_text_context + "\n\n" + content, "table", start))
         else:
-            if last_text_context:
-                blocks.append((last_text_context + "\n\n" + content, "table"))
-            else:
-                blocks.append((content, "table"))
+            blocks.append((content, "table", start))
     return blocks
+
+
+def _segment_blocks(text: str) -> list[tuple[str, str]]:
+    """Split text into (content, type) blocks where type is 'text' or 'table'."""
+    return [(content, block_type) for content, block_type, _ in _segment_blocks_with_offsets(text)]
 
 
 # ---------------------------------------------------------------------------
@@ -173,34 +249,20 @@ def create_chunks(
     """Create table-aware child chunks with global sequence indices.
 
     No parent objects are emitted: with the pseudo-parents strategy, parent
-    context is recovered at retrieval time by querying Qdrant for neighbours
-    of each reranked child within the same document (using `sequence_index`).
+    context is recovered at retrieval time by fetching the neighbours of each
+    reranked child within the same document (using `sequence_index`).
     """
     del parent_chunk_size  # pseudo-parents don't need a parent size
 
     if not texts:
         return []
 
-    # Build page offset mapping for page number estimation
-    element_offsets: list[tuple[int, int]] = []
-    offset = 0
-    for i, t in enumerate(texts):
-        element_offsets.append((offset, i))
-        offset += len(t) + 2
+    filing = detect_filing(texts)
 
-    def _page_for_offset(char_offset: int) -> int:
-        """Estimate page number from character offset (1-indexed)."""
-        page_idx = 0
-        for start, idx in element_offsets:
-            if start <= char_offset:
-                page_idx = idx
-            else:
-                break
-        return page_idx + 1
-
-    # Merge cross-page tables and segment into typed blocks
-    full_text = _merge_cross_page_tables(texts)
-    blocks = _segment_blocks(full_text)
+    # Merge cross-page tables (keeping page start offsets) and segment into
+    # typed blocks that remember where they sit in the merged text.
+    full_text, page_starts = _merge_pages(texts)
+    blocks = _segment_blocks_with_offsets(full_text)
 
     # Split each block into child-sized pieces
     child_splitter = RecursiveCharacterTextSplitter(
@@ -209,22 +271,29 @@ def create_chunks(
         separators=["\n\n", "\n", ". ", " ", ""],
     )
 
-    child_pieces: list[tuple[str, str]] = []  # (text, content_type)
-    for block_text, block_type in blocks:
+    # (text, content_type, page_number). Each piece is located in full_text
+    # by searching forward from the previous piece, so overlap, prepended
+    # table headers and heading context never skew the page mapping.
+    child_pieces: list[tuple[str, str, int]] = []
+    for block_text, block_type, block_start in blocks:
+        cursor = block_start
         if block_type == "table":
             for piece in _split_table(block_text, child_chunk_size):
-                child_pieces.append((piece, "table"))
+                # Header rows and heading context are repeated in every
+                # piece; the last line is always a data row unique to it.
+                needle = piece.rstrip().rsplit("\n", 1)[-1]
+                cursor = _locate(full_text, needle, cursor)
+                child_pieces.append((piece, "table", _page_for_offset(page_starts, cursor)))
         else:
             for piece in child_splitter.split_text(block_text):
-                child_pieces.append((piece, "text"))
+                cursor = _locate(full_text, piece, cursor)
+                child_pieces.append((piece, "text", _page_for_offset(page_starts, cursor)))
 
     if not child_pieces:
         return []
 
     chunks: list[Chunk] = []
-    running_offset = 0
-    for n, (child_text, child_type) in enumerate(child_pieces):
-        page_num = _page_for_offset(running_offset)
+    for n, (child_text, child_type, page_num) in enumerate(child_pieces):
         child_uuid = _deterministic_uuid(
             f"{document_id}_c_{n}_{child_text[:64]}"
         )
@@ -235,6 +304,9 @@ def create_chunks(
                 document_id=document_id,
                 source_file=source_file,
                 company_name=company_name,
+                filing_type=filing.filing_type,
+                fiscal_year=filing.fiscal_year,
+                period_end=filing.period_end,
                 page_number=page_num,
                 chunk_type="child",
                 parent_id=None,
@@ -242,6 +314,5 @@ def create_chunks(
                 sequence_index=n,
             ),
         ))
-        running_offset += len(child_text) + 2  # +2 for join separator
 
     return chunks

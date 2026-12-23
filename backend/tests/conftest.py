@@ -6,13 +6,25 @@ from fastapi.testclient import TestClient
 from rag_engine.llm.generator import AnswerGenerator
 from rag_engine.main import app
 from rag_engine.models.schemas import Chunk, ChunkMetadata
+from rag_engine.store import VectorStore
+
+
+@pytest.fixture(autouse=True)
+def no_api_keys(monkeypatch):
+    """Tests never reach the real Voyage, Claude or turbopuffer APIs set up in .env."""
+    monkeypatch.setattr("rag_engine.config.settings.turbopuffer_api_key", "")
+    monkeypatch.setattr("rag_engine.config.settings.voyage_api_key", "")
+    monkeypatch.setattr("rag_engine.config.settings.anthropic_api_key", "")
 
 
 @pytest.fixture
-def mock_qdrant():
-    mock = AsyncMock()
-    mock.get_collections.return_value = AsyncMock(collections=[])
-    return mock
+def mock_store():
+    """An empty vector store. Set `hybrid_search.return_value` to give it results."""
+    store = AsyncMock(spec=VectorStore)
+    store.hybrid_search.return_value = []
+    store.list_filings.return_value = []
+    store.fetch_ranges.side_effect = lambda collection, ranges: [[] for _ in ranges]
+    return store
 
 
 @pytest.fixture
@@ -22,9 +34,9 @@ def mock_generator():
 
 
 @pytest.fixture
-def client(mock_qdrant, mock_generator):
+def client(mock_store, mock_generator, monkeypatch):
+    monkeypatch.setattr("rag_engine.main.create_store", lambda: mock_store)
     with TestClient(app) as c:
-        app.state.qdrant = mock_qdrant
         app.state.generator = mock_generator
         yield c
 
@@ -41,10 +53,9 @@ def mock_expander():
 def mock_embedder():
     """Mock embedder that returns deterministic vectors."""
     embedder = MagicMock()
+    embedder.dense_dim = 384
     embedder.embed_texts.return_value = [[0.1] * 384]
-    embedder.embed_sparse.return_value = [{"indices": [1, 2, 3], "values": [0.5, 0.3, 0.1]}]
     embedder.embed_query.return_value = [0.1] * 384
-    embedder.embed_query_sparse.return_value = {"indices": [1, 2, 3], "values": [0.5, 0.3, 0.1]}
     return embedder
 
 

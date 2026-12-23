@@ -1,76 +1,17 @@
 """Tests for RAGAS-style evaluation metrics."""
 
-import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from rag_engine.eval.metrics import (
     MetricEvaluator,
-    _cosine_similarity,
-    _parse_float,
-    _parse_json_list,
     _strip_markdown,
+    average_precision,
     evidence_found,
+    numbers_match,
 )
-
-
-def _mock_evaluator(responses: list[str]) -> MetricEvaluator:
-    """Create evaluator with mock client returning predetermined responses."""
-    mock_client = MagicMock()
-    call_count = {"i": 0}
-
-    def _create(**kwargs):
-        idx = call_count["i"]
-        call_count["i"] += 1
-        mock_resp = MagicMock()
-        mock_resp.content = [MagicMock(text=responses[idx % len(responses)])]
-        return mock_resp
-
-    mock_client.messages.create.side_effect = _create
-    return MetricEvaluator(client=mock_client, api_key="sk-test")
-
-
-# --- Helper tests ---
-
-
-def test_parse_json_list_valid():
-    assert _parse_json_list('["a", "b"]') == ["a", "b"]
-
-
-def test_parse_json_list_with_code_fence():
-    assert _parse_json_list('```json\n["a"]\n```') == ["a"]
-
-
-def test_parse_json_list_invalid():
-    assert _parse_json_list("not json") == []
-
-
-def test_parse_float_valid():
-    assert _parse_float("0.85") == 0.85
-
-
-def test_parse_float_with_text():
-    assert _parse_float("The score is 0.7 out of 1.0") == 0.7
-
-
-def test_parse_float_clamped():
-    assert _parse_float("1.5") == 1.0
-
-
-def test_parse_float_invalid():
-    assert _parse_float("no number") == 0.0
-
-
-def test_cosine_similarity_identical():
-    assert _cosine_similarity([1, 0], [1, 0]) == 1.0
-
-
-def test_cosine_similarity_orthogonal():
-    assert _cosine_similarity([1, 0], [0, 1]) == 0.0
-
-
-def test_cosine_similarity_zero_vector():
-    assert _cosine_similarity([0, 0], [1, 1]) == 0.0
-
+from rag_engine.llm.claude_code import ClaudeCodeError, UsageLimitError
 
 # --- _strip_markdown tests ---
 
@@ -200,194 +141,109 @@ def test_evidence_found_scattered_fragments_rejected():
     assert score < 0.7
 
 
-# --- Faithfulness ---
+# --- Judge tests ---
 
 
-def test_faithfulness_all_supported():
-    evaluator = _mock_evaluator([
-        json.dumps(["Revenue was $1B", "Growth was 10%"]),  # extract claims
-        json.dumps([True, True]),  # verify claims
-    ])
-    score = evaluator.faithfulness(
-        question="What was revenue?",
-        answer="Revenue was $1B with 10% growth.",
-        contexts=["Revenue reached $1B. Growth was 10%."],
-    )
-    assert score == 1.0
+def _correctness(**overrides):
+    return {
+        "reason": "r", "expected_value": None, "answer_value": None,
+        "verdict": "correct", "relevancy": 0.9, **overrides,
+    }
 
 
-def test_faithfulness_partial_support():
-    evaluator = _mock_evaluator([
-        json.dumps(["Revenue was $1B", "Growth was 10%"]),
-        json.dumps([True, False]),
-    ])
-    score = evaluator.faithfulness(
-        question="What was revenue?",
-        answer="Revenue was $1B with 10% growth.",
-        contexts=["Revenue reached $1B."],
-    )
-    assert score == 0.5
+def _grounding(claims=(True, False), contexts=(True, False), facts=(True,)):
+    return {
+        "answer_claims": [{"claim": "c", "supported": s} for s in claims],
+        "contexts": [{"index": i, "relevant": r} for i, r in enumerate(contexts, 1)],
+        "expected_facts": [{"fact": "f", "found": v} for v in facts],
+    }
 
 
-def test_faithfulness_empty_contexts():
-    evaluator = _mock_evaluator([])
-    score = evaluator.faithfulness("Q?", "Answer", [])
-    assert score == 0.0
+def _evaluate(*replies, contexts=("c1", "c2")):
+    """Score one answer with a judge that gives `replies` in order."""
+    client = MagicMock()
+    client.run.side_effect = replies
+    return MetricEvaluator(client=client).evaluate("Q?", "A", list(contexts), "GT")
 
 
-def test_faithfulness_empty_answer():
-    evaluator = _mock_evaluator([])
-    score = evaluator.faithfulness("Q?", "", ["context"])
-    assert score == 0.0
-
-
-def test_faithfulness_mismatched_verdicts_length():
-    """If LLM returns fewer verdicts than claims, return 0.0."""
-    evaluator = _mock_evaluator([
-        json.dumps(["Claim A", "Claim B", "Claim C"]),  # 3 claims
-        json.dumps([True, False]),  # only 2 verdicts
-    ])
-    score = evaluator.faithfulness("Q?", "Answer", ["context"])
-    assert score == 0.0
-
-
-# --- Answer Relevancy ---
-
-
-def test_answer_relevancy_llm_fallback():
-    evaluator = _mock_evaluator(["0.85"])
-    score = evaluator.answer_relevancy("What was revenue?", "Revenue was $1B.")
-    assert score == 0.85
-
-
-def test_answer_relevancy_empty_answer():
-    evaluator = _mock_evaluator([])
-    score = evaluator.answer_relevancy("Q?", "")
-    assert score == 0.0
-
-
-def test_answer_relevancy_with_embedder():
-    evaluator = _mock_evaluator([
-        json.dumps(["What was the revenue?", "How much revenue?", "Revenue amount?"]),
-    ])
-    mock_embedder = MagicMock()
-    mock_embedder.embed_query.return_value = [1.0, 0.0]
-
-    score = evaluator.answer_relevancy(
-        "What was revenue?", "Revenue was $1B.", embedder=mock_embedder,
-    )
-    # All generated questions embed to the same vector as original → cosine sim = 1.0
-    assert score == 1.0
-
-
-# --- Context Precision ---
-
-
-def test_context_precision_all_relevant():
-    evaluator = _mock_evaluator([json.dumps([True, True])])
-    score = evaluator.context_precision(
-        "What was revenue?", ["ctx1", "ctx2"], "$1B",
-    )
-    assert score == 1.0
-
-
-def test_context_precision_first_irrelevant():
-    evaluator = _mock_evaluator([json.dumps([False, True])])
-    score = evaluator.context_precision(
-        "What was revenue?", ["irrelevant", "Revenue was $1B"], "$1B",
-    )
-    # MAP: only second is relevant, precision at rank 2 = 1/2
-    assert score == 0.5
-
-
-def test_context_precision_empty():
-    evaluator = _mock_evaluator([])
-    score = evaluator.context_precision("Q?", [], "answer")
-    assert score == 0.0
-
-
-def test_context_precision_mismatched_relevance_length():
-    """If LLM returns fewer relevance booleans than contexts, return 0.0."""
-    evaluator = _mock_evaluator([json.dumps([True])])  # 1 bool for 3 contexts
-    score = evaluator.context_precision("Q?", ["c1", "c2", "c3"], "answer")
-    assert score == 0.0
-
-
-# --- Context Recall ---
-
-
-def test_context_recall_all_attributable():
-    evaluator = _mock_evaluator([
-        json.dumps({
-            "claims": ["Revenue was $1B", "Growth was 10%"],
-            "attributable": [True, True],
-        }),
-    ])
-    score = evaluator.context_recall("Q?", ["context"], "Revenue was $1B with 10% growth")
-    assert score == 1.0
-
-
-def test_context_recall_partial():
-    evaluator = _mock_evaluator([
-        json.dumps({
-            "claims": ["Revenue was $1B", "Growth was 10%"],
-            "attributable": [True, False],
-        }),
-    ])
-    score = evaluator.context_recall("Q?", ["context"], "Revenue was $1B with 10% growth")
-    assert score == 0.5
-
-
-def test_context_recall_empty_ground_truth():
-    evaluator = _mock_evaluator([])
-    score = evaluator.context_recall("Q?", ["ctx"], "")
-    assert score == 0.0
-
-
-def test_context_recall_mismatched_attributable_length():
-    """If LLM returns fewer attributable booleans than claims, return 0.0."""
-    evaluator = _mock_evaluator([
-        json.dumps({
-            "claims": ["Claim A", "Claim B", "Claim C"],
-            "attributable": [True, False],  # only 2 for 3 claims
-        }),
-    ])
-    score = evaluator.context_recall("Q?", ["ctx"], "ground truth")
-    assert score == 0.0
-
-
-# --- Cosine similarity edge cases ---
-
-
-def test_cosine_similarity_mismatched_dimensions():
-    """Mismatched vector lengths should raise ValueError."""
-    import pytest
-    with pytest.raises(ValueError):
-        _cosine_similarity([1, 0, 0], [1, 0])
-
-
-# --- Evaluate (aggregate) ---
-
-
-def test_evaluate_returns_all_metrics():
-    evaluator = _mock_evaluator([
-        # faithfulness: extract + verify
-        json.dumps(["claim1"]),
-        json.dumps([True]),
-        # answer_relevancy (LLM fallback)
-        "0.9",
-        # context_precision
-        json.dumps([True]),
-        # context_recall
-        json.dumps({"claims": ["claim1"], "attributable": [True]}),
-    ])
-    scores = evaluator.evaluate(
-        question="Q?",
-        answer="Answer",
-        contexts=["context"],
-        ground_truth="truth",
-    )
-    assert scores.faithfulness == 1.0
+def test_evaluate_scores_all_metrics():
+    scores = _evaluate(_correctness(), _grounding())
+    assert scores.correctness == "correct"
     assert scores.answer_relevancy == 0.9
+    assert scores.faithfulness == 0.5
     assert scores.context_precision == 1.0
     assert scores.context_recall == 1.0
+    assert scores.errors == {}
+
+
+@pytest.mark.parametrize(("match", "verdict"), [(True, "correct"), (False, "incorrect")])
+def test_numeric_tolerance_overrides_the_judges_verdict(match, verdict):
+    judge_says = "incorrect" if match else "correct"
+    reply = _correctness(expected_value=42.69, answer_value=42.72, verdict=judge_says)
+    with patch("rag_engine.eval.metrics.numbers_match", return_value=match) as mock:
+        scores = _evaluate(reply, _grounding())
+    mock.assert_called_once_with(42.69, 42.72)
+    assert scores.correctness == verdict
+
+
+def test_refusal_is_kept_separate_from_wrong():
+    scores = _evaluate(
+        _correctness(verdict="refusal", expected_value=1.0, answer_value=1.0), _grounding()
+    )
+    assert scores.correctness == "refusal"
+
+
+def test_judge_failure_is_an_error_not_a_zero():
+    scores = _evaluate(_correctness(), ClaudeCodeError("boom"))
+    assert scores.correctness == "correct"
+    assert scores.faithfulness is None
+    assert scores.context_recall is None
+    assert scores.errors == {"grounding": "boom"}
+
+
+def test_usage_limit_stops_the_run():
+    with pytest.raises(UsageLimitError):
+        _evaluate(UsageLimitError("limit"))
+
+
+def test_answer_without_claims_has_no_faithfulness_score():
+    scores = _evaluate(_correctness(verdict="refusal"), _grounding(claims=()))
+    assert scores.faithfulness is None
+    assert scores.errors == {}
+
+
+def test_ungraded_context_is_an_error_for_precision_only():
+    scores = _evaluate(_correctness(), _grounding(contexts=(True,)))
+    assert scores.context_precision is None
+    assert "context_precision" in scores.errors
+    assert scores.faithfulness == 0.5
+
+
+def test_no_contexts_scores_zero_retrieval_without_calling_the_judge():
+    scores = _evaluate(_correctness(), contexts=())
+    assert scores.context_recall == 0.0
+    assert scores.faithfulness is None
+
+
+def test_average_precision():
+    assert average_precision([True, False]) == 1.0
+    assert average_precision([False, True]) == 0.5
+    assert average_precision([False, False]) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "ok"),
+    [
+        (42.69, 42.72, True),
+        (100.0, 101.0, True),
+        (100.0, 102.0, False),
+        (0.4, 0.447, True),  # rounds to the expected value
+        (0.4, 0.5, False),
+        (-5.0, -5.01, True),
+        (-5.0, 5.0, False),
+        (0.0, 0.0, True),
+        (0.0, 0.3, False),
+    ],
+)
+def test_numbers_match(expected, actual, ok):
+    assert numbers_match(expected, actual) is ok

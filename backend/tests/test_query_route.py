@@ -61,3 +61,29 @@ def test_query_with_company_filter(mock_retrieve, client):
     call_kwargs = mock_retrieve.call_args.kwargs
     assert call_kwargs["company_name"] == "ACME"
     assert call_kwargs["collection_name"] == "my_docs"
+
+
+@patch("rag_engine.api.routes.query.retrieve", new_callable=AsyncMock)
+def test_query_defaults_do_not_override_retrieval_settings(mock_retrieve, client):
+    """Regression: top_k used to default to 5 and was passed as the hybrid
+    candidate count, which starved the reranker (5 candidates <= top_n=5 means
+    no reranking at all). Both knobs must default to 0 = "use settings"."""
+    mock_retrieve.return_value = QueryResponse(answer="Answer.", sources=[])
+
+    client.post("/query/", json={"query": "Revenue?"})
+
+    call_kwargs = mock_retrieve.call_args.kwargs
+    assert call_kwargs["top_k"] == 0
+    assert call_kwargs["top_n"] == 0
+
+
+@patch("rag_engine.api.routes.query.retrieve", new_callable=AsyncMock)
+def test_query_passes_explicit_top_k_and_top_n(mock_retrieve, client):
+    """Explicit candidate pool and source count should both reach retrieve()."""
+    mock_retrieve.return_value = QueryResponse(answer="Answer.", sources=[])
+
+    client.post("/query/", json={"query": "Revenue?", "top_k": 80, "top_n": 8})
+
+    call_kwargs = mock_retrieve.call_args.kwargs
+    assert call_kwargs["top_k"] == 80
+    assert call_kwargs["top_n"] == 8

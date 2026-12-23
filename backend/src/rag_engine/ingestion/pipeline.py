@@ -1,68 +1,21 @@
-"""Ingestion pipeline: parse → chunk → embed → upsert to Qdrant."""
+"""Ingestion pipeline: parse → chunk → embed → store."""
 
 from __future__ import annotations
 
 import logging
-
-from qdrant_client import AsyncQdrantClient, models
 
 from rag_engine.config import settings
 from rag_engine.ingestion.cache import load_cached_texts, save_cached_texts
 from rag_engine.ingestion.chunker import create_chunks
 from rag_engine.ingestion.embedder import Embedder, strip_markdown_for_embedding
 from rag_engine.ingestion.parser import generate_document_id, parse_pdf
-from rag_engine.models.schemas import Chunk
+from rag_engine.store import VectorStore
 
 logger = logging.getLogger(__name__)
 
-DENSE_DIM = 384  # BAAI/bge-small-en-v1.5
-
-
-async def ensure_collection(
-    client: AsyncQdrantClient,
-    collection_name: str,
-) -> None:
-    """Create the Qdrant collection if it doesn't exist.
-
-    Uses named vectors: 'dense' (384-dim) + 'sparse' (BM25). Adds payload
-    indexes on `document_id` (keyword) and `sequence_index` (integer) so
-    neighbour-expansion range queries hit an index.
-    """
-    collections = await client.get_collections()
-    existing = [c.name for c in collections.collections]
-    if collection_name in existing:
-        return
-
-    await client.create_collection(
-        collection_name=collection_name,
-        vectors_config={
-            "dense": models.VectorParams(
-                size=DENSE_DIM,
-                distance=models.Distance.COSINE,
-            ),
-        },
-        sparse_vectors_config={
-            "sparse": models.SparseVectorParams(
-                modifier=models.Modifier.IDF,
-            ),
-        },
-    )
-
-    # Indexes used by neighbour expansion in retrieval/search.expand_to_neighbours.
-    await client.create_payload_index(
-        collection_name=collection_name,
-        field_name="document_id",
-        field_schema=models.PayloadSchemaType.KEYWORD,
-    )
-    await client.create_payload_index(
-        collection_name=collection_name,
-        field_name="sequence_index",
-        field_schema=models.PayloadSchemaType.INTEGER,
-    )
-
 
 async def ingest_pdf(
-    client: AsyncQdrantClient,
+    store: VectorStore,
     file_path: str,
     company_name: str = "",
     collection_name: str = "",
@@ -75,7 +28,9 @@ async def ingest_pdf(
     Returns (document_id, chunks_created).
     """
     collection = collection_name or settings.collection_name
-    await ensure_collection(client, collection)
+    if embedder is None:
+        embedder = Embedder()
+    await store.ensure_collection(collection, embedder.dense_dim)
 
     # Generate ID first (needed as cache key)
     document_id = generate_document_id(file_path, company_name)
@@ -107,6 +62,13 @@ async def ingest_pdf(
 
     logger.info("Created %d chunks", len(chunks))
 
+    # Drop any chunks from a previous ingestion of this document. Chunk IDs
+    # are content-derived, so an edited PDF would otherwise leave orphaned
+    # chunks behind, and neighbour expansion would stitch stale and fresh
+    # sequence indexes together. Done after parsing/chunking succeed so a
+    # failed parse never wipes existing data.
+    await store.delete_document(collection, document_id)
+
     if not chunks:
         return document_id, 0
 
@@ -121,9 +83,6 @@ async def ingest_pdf(
 
     # Embed and upsert in batches to avoid OOM on large documents. With
     # pseudo-parents there are no parent chunks — all chunks are children.
-    if embedder is None:
-        embedder = Embedder()
-
     batch_size = settings.ingestion_batch_size
     total_upserted = 0
     for start in range(0, len(chunks), batch_size):
@@ -133,51 +92,9 @@ async def ingest_pdf(
             "Embedding batch %d-%d of %d...",
             start, start + len(batch), len(chunks),
         )
-        dense_embeddings = embedder.embed_texts(batch_texts)
-        sparse_embeddings = embedder.embed_sparse(batch_texts)
-
-        points = _build_points(batch, dense_embeddings, sparse_embeddings)
-        await client.upsert(collection_name=collection, points=points)
-        total_upserted += len(points)
-        logger.info("Upserted %d / %d points", total_upserted, len(chunks))
+        dense_vectors = embedder.embed_texts(batch_texts)
+        await store.upsert(collection, batch, batch_texts, dense_vectors)
+        total_upserted += len(batch)
+        logger.info("Stored %d / %d chunks", total_upserted, len(chunks))
 
     return document_id, len(chunks)
-
-
-def _chunk_payload(chunk: Chunk) -> dict:
-    """Serialize chunk metadata + text into the Qdrant payload."""
-    return {
-        "text": chunk.text,
-        "document_id": chunk.metadata.document_id,
-        "source_file": chunk.metadata.source_file,
-        "company_name": chunk.metadata.company_name,
-        "page_number": chunk.metadata.page_number,
-        "chunk_type": chunk.metadata.chunk_type,
-        "parent_id": chunk.metadata.parent_id,
-        "content_type": chunk.metadata.content_type,
-        "sequence_index": chunk.metadata.sequence_index,
-    }
-
-
-def _build_points(
-    chunks: list[Chunk],
-    dense_embeddings: list[list[float]],
-    sparse_embeddings: list[dict],
-) -> list[models.PointStruct]:
-    """Build Qdrant point structs from chunks and embeddings."""
-    points = []
-    for chunk, dense_vec, sparse_vec in zip(
-        chunks, dense_embeddings, sparse_embeddings, strict=True
-    ):
-        points.append(models.PointStruct(
-            id=chunk.id,
-            vector={
-                "dense": dense_vec,
-                "sparse": models.SparseVector(
-                    indices=sparse_vec["indices"],
-                    values=sparse_vec["values"],
-                ),
-            },
-            payload=_chunk_payload(chunk),
-        ))
-    return points

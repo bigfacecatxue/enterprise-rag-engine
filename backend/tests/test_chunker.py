@@ -230,3 +230,97 @@ def test_table_block_without_preceding_text():
     blocks = _segment_blocks(text)
     assert len(blocks) == 1
     assert blocks[0][1] == "table"
+
+
+# --- Page number regression tests ---
+#
+# Page numbers used to be estimated by accumulating chunk lengths, which
+# drifted by tens of pages on real 10-Ks because chunk overlap, repeated table
+# headers and prepended heading context all inflated the running offset.
+
+
+def _true_page(texts: list[str], probe: str) -> int | None:
+    """1-indexed page whose raw text contains `probe`, or None."""
+    for i, t in enumerate(texts):
+        if probe in t:
+            return i + 1
+    return None
+
+
+def test_page_numbers_match_source_page_for_text_chunks():
+    """Every text chunk must report the page its text actually came from."""
+    texts = [
+        f"Page {p} discussion. " + " ".join(f"p{p}w{i} revenue grew." for i in range(120))
+        for p in range(1, 9)
+    ]
+    chunks = create_chunks(
+        texts, document_id="d", source_file="t.pdf", child_chunk_size=400, child_chunk_overlap=80
+    )
+    assert len(chunks) > len(texts)  # several chunks per page, so overlap matters
+    for c in chunks:
+        expected = _true_page(texts, c.text[:60])
+        assert expected is not None
+        assert c.metadata.page_number == expected, (c.metadata.page_number, expected, c.text[:60])
+
+
+def test_page_numbers_do_not_drift_on_long_documents():
+    """Regression: with 40 pages of overlapping chunks, the last chunk must
+    still land on page 40 (the old accumulator put it many pages later)."""
+    texts = [f"Sentence about item 0 on page {p}. " * 60 for p in range(1, 41)]
+    chunks = create_chunks(
+        texts, document_id="d", source_file="t.pdf", child_chunk_size=500, child_chunk_overlap=100
+    )
+    assert chunks[0].metadata.page_number == 1
+    assert chunks[-1].metadata.page_number == 40
+    pages = [c.metadata.page_number for c in chunks]
+    assert pages == sorted(pages)
+    assert set(pages) == set(range(1, 41))
+
+
+def test_page_numbers_for_cross_page_table_rows():
+    """A merged cross-page table split into pieces should attribute each
+    piece to the page holding its last data row."""
+    header = "| Item | 2022 | 2021 |\n|---|---|---|\n"
+    assets = "".join(f"| Asset {i} | {i} | {i} |\n" for i in range(30))
+    liabilities = "".join(f"| Liability {i} | {i} | {i} |\n" for i in range(30))
+    page1 = "## Balance Sheet\n\n" + header + assets
+    page2 = liabilities + "\nNarrative after table."
+    texts = [page1, page2]
+    chunks = create_chunks(
+        texts, document_id="d", source_file="t.pdf", child_chunk_size=400, child_chunk_overlap=0
+    )
+    table_chunks = [c for c in chunks if c.metadata.content_type == "table"]
+    assert len(table_chunks) >= 3
+    for c in table_chunks:
+        last_row = c.text.rstrip().rsplit("\n", 1)[-1]
+        assert c.metadata.page_number == _true_page(texts, last_row)
+    narrative = [c for c in chunks if "Narrative after table" in c.text]
+    assert narrative and narrative[0].metadata.page_number == 2
+
+
+def test_page_number_for_table_ignores_prepended_context():
+    """Heading context copied in front of a table must not pull the table's
+    page back to where the heading lives."""
+    page1 = "## Segment Results\n(in millions)"
+    page2 = "| Segment | Revenue |\n|---|---|\n| North America | 500 |"
+    chunks = create_chunks([page1, page2], document_id="d", source_file="t.pdf")
+    table = [c for c in chunks if c.metadata.content_type == "table"][0]
+    assert "Segment Results" in table.text  # context still embedded
+    assert table.metadata.page_number == 2
+
+
+def test_blank_pages_do_not_shift_page_numbers():
+    chunks = create_chunks(
+        ["", "first text", "", "", "fifth text"], "d", "f.pdf",
+        child_chunk_size=12, child_chunk_overlap=0,
+    )
+    assert [(c.text, c.metadata.page_number) for c in chunks] == [
+        ("first text", 2), ("fifth text", 5),
+    ]
+
+
+def test_table_continues_across_a_blank_page():
+    head = "| Item | 2022 |\n|---|---|\n| Cash | 1 |"
+    chunks = create_chunks([head, "", "| Debt | 2 |", "closing text"], "d", "f.pdf")
+    assert [(c.metadata.content_type, c.metadata.page_number) for c in chunks][-1] == ("text", 4)
+    assert "Cash" in chunks[0].text and "Debt" in chunks[0].text

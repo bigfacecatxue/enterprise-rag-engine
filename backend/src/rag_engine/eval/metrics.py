@@ -1,20 +1,19 @@
-"""RAGAS-style evaluation metrics using Claude as judge."""
+"""Evaluation metrics: evidence matching, and Claude as judge."""
 
 from __future__ import annotations
 
-import json
 import logging
+import math
 import re
-from typing import TYPE_CHECKING
 
 from rag_engine.config import settings
-
-if TYPE_CHECKING:
-    from anthropic import Anthropic
-
-    from rag_engine.eval.models import MetricScores
+from rag_engine.eval.models import MetricScores
+from rag_engine.llm.claude_code import ClaudeCodeClient, ClaudeCodeError, UsageLimitError
 
 logger = logging.getLogger(__name__)
+
+# Relative difference allowed between a numeric answer and the expected one.
+NUMERIC_TOLERANCE = 0.01
 
 
 def _strip_markdown(text: str) -> str:
@@ -120,286 +119,213 @@ def _extract_content_words(words: list[str]) -> list[str]:
     return content
 
 
-class MetricEvaluator:
-    """Computes RAGAS-style metrics using Claude API calls."""
+# --- LLM judge ---
 
-    def __init__(
-        self,
-        client: Anthropic | None = None,
-        api_key: str = "",
-        model: str = "",
-    ) -> None:
-        self._client = client
-        self._api_key = api_key or settings.anthropic_api_key
+GROUNDING_SYSTEM = """\
+You grade the retrieval and grounding of a financial question-answering system. \
+Judge only from the text given, never from your own knowledge of the companies."""
+
+GROUNDING_PROMPT = """\
+Grade three things independently.
+
+1. answer_claims: every factual claim in the ANSWER, and whether the CONTEXTS \
+support it. A calculated figure is supported if its inputs are in the contexts \
+and the arithmetic is right. Ignore the EXPECTED ANSWER here. Statements that \
+information is missing are not claims. Use an empty list if there are no claims.
+2. contexts: for each context, in order, whether it helps answer the QUESTION.
+3. expected_facts: the facts needed to reach the EXPECTED ANSWER, and whether \
+the CONTEXTS contain them. For a calculated figure, the facts are its inputs.
+
+QUESTION: {question}
+
+EXPECTED ANSWER: {expected}
+
+ANSWER:
+{answer}
+
+CONTEXTS:
+{contexts}"""
+
+CORRECTNESS_SYSTEM = """\
+You grade answers to financial questions against a reference answer."""
+
+CORRECTNESS_PROMPT = """\
+Compare the ANSWER with the EXPECTED ANSWER and choose a verdict:
+- "refusal": the answer declines or says the information is unavailable, and \
+the expected answer does not say the same.
+- "correct": it reaches the same conclusion. Extra detail is fine. Differences \
+in rounding, units or wording are fine.
+- "incorrect": it reaches a different conclusion, contradicts the expected \
+answer, or omits an essential part of it.
+
+If the expected answer is essentially one number, also give expected_value and \
+answer_value: both numbers converted to the same unit (for example both in USD \
+millions, or both in percent). Otherwise set both to null. Copy values as \
+written, with decreases and losses as negative numbers in both; do not \
+recalculate or correct them.
+
+Also rate relevancy from 0.0 to 1.0: how directly the answer addresses the \
+question, whether or not it is correct.
+
+QUESTION: {question}
+
+EXPECTED ANSWER: {expected}
+
+ANSWER:
+{answer}"""
+
+
+def _object(**properties: dict) -> dict:
+    """JSON schema for an object whose properties are all required."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _list_of(**properties: dict) -> dict:
+    return {"type": "array", "items": _object(**properties)}
+
+
+_STR, _BOOL = {"type": "string"}, {"type": "boolean"}
+_NUMBER_OR_NULL = {"type": ["number", "null"]}
+
+# Each claim carries its own verdict, so the two can never get out of step.
+GROUNDING_SCHEMA = _object(
+    answer_claims=_list_of(claim=_STR, supported=_BOOL),
+    contexts=_list_of(index={"type": "integer"}, relevant=_BOOL),
+    expected_facts=_list_of(fact=_STR, found=_BOOL),
+)
+CORRECTNESS_SCHEMA = _object(
+    reason=_STR,
+    expected_value=_NUMBER_OR_NULL,
+    answer_value=_NUMBER_OR_NULL,
+    verdict={"type": "string", "enum": ["correct", "incorrect", "refusal"]},
+    relevancy={"type": "number"},
+)
+
+
+def numbers_match(expected: float, actual: float) -> bool:
+    """Decide whether a numeric answer counts as correct.
+
+    Both values are already in the same unit. Accepts a relative difference of
+    up to NUMERIC_TOLERANCE, or an answer that gives the expected value when
+    rounded to the same number of decimals (0.447 matches an expected 0.4).
+    """
+    if math.isclose(expected, actual, rel_tol=0.0, abs_tol=abs(expected) * NUMERIC_TOLERANCE):
+        return True
+    decimals = len(f"{expected:.10f}".rstrip("0").partition(".")[2])
+    # Anything can round to 0, so an expected 0 must be matched exactly.
+    return expected != 0 and round(actual, decimals) == expected
+
+
+def average_precision(relevance: list[bool]) -> float:
+    """Average precision over ranked contexts: rewards relevant ones ranked first."""
+    hits = 0
+    total = 0.0
+    for rank, relevant in enumerate(relevance, 1):
+        if relevant:
+            hits += 1
+            total += hits / rank
+    return total / hits if hits else 0.0
+
+
+class MetricEvaluator:
+    """Scores answers with Claude as judge, using the Claude subscription."""
+
+    def __init__(self, client: ClaudeCodeClient | None = None, model: str = "") -> None:
+        self._client = client or ClaudeCodeClient(cache_dir=settings.eval_llm_cache_dir)
         self._model = model or settings.eval_model
 
-    @property
-    def client(self) -> Anthropic | None:
-        """Lazy-load the Anthropic client."""
-        if self._client is None and self._api_key:
-            try:
-                from anthropic import Anthropic
-
-                self._client = Anthropic(api_key=self._api_key)
-            except ImportError:
-                logger.warning("anthropic package not installed")
-        return self._client
-
-    def _call_llm(self, prompt: str) -> str:
-        """Make a single Claude API call and return the text response."""
-        client = self.client
-        if client is None:
-            return ""
-        response = client.messages.create(
-            model=self._model,
-            max_tokens=2048,
-            temperature=0.0,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return response.content[0].text
-
-    # --- Faithfulness ---
-
-    def faithfulness(self, question: str, answer: str, contexts: list[str]) -> float:
-        """Extract claims from answer, verify each against contexts.
-
-        Returns ratio of supported claims (0.0 - 1.0).
-        """
-        if not answer or not contexts:
-            return 0.0
-
-        # Step 1: Extract claims
-        extract_prompt = (
-            "Extract all factual claims from the following answer to a question.\n"
-            "Return a JSON array of strings, one per claim. Only return the JSON array.\n\n"
-            f"Question: {question}\n"
-            f"Answer: {answer}"
-        )
-        claims_raw = self._call_llm(extract_prompt)
-        claims = _parse_json_list(claims_raw)
-        if not claims:
-            return 0.0
-
-        # Step 2: Verify each claim
-        context_block = "\n\n".join(f"[Context {i+1}]: {c}" for i, c in enumerate(contexts))
-        verify_prompt = (
-            "For each claim below, determine if it is supported by the provided contexts.\n"
-            "Return a JSON array of booleans (true if supported, false if not).\n"
-            "Only return the JSON array.\n\n"
-            f"Contexts:\n{context_block}\n\n"
-            f"Claims: {json.dumps(claims)}"
-        )
-        verdicts_raw = self._call_llm(verify_prompt)
-        verdicts = _parse_json_list(verdicts_raw)
-
-        if not verdicts:
-            return 0.0
-
-        if len(verdicts) != len(claims):
-            return 0.0
-
-        supported = sum(1 for v in verdicts if v is True)
-        return supported / len(claims)
-
-    # --- Answer Relevancy ---
-
-    def answer_relevancy(
-        self,
-        question: str,
-        answer: str,
-        embedder: object | None = None,
-    ) -> float:
-        """Generate N hypothetical questions from the answer, compute cosine similarity
-        to original question. Returns mean similarity (0.0 - 1.0).
-
-        If no embedder is available, falls back to LLM-based relevance scoring.
-        """
-        if not answer:
-            return 0.0
-
-        if embedder is not None and hasattr(embedder, "embed_query"):
-            return self._answer_relevancy_embedding(question, answer, embedder)
-
-        return self._answer_relevancy_llm(question, answer)
-
-    def _answer_relevancy_embedding(
-        self, question: str, answer: str, embedder: object
-    ) -> float:
-        """Embedding-based answer relevancy."""
-        gen_prompt = (
-            "Generate 3 questions that the following answer could be responding to.\n"
-            "Return a JSON array of 3 question strings. Only return the JSON array.\n\n"
-            f"Answer: {answer}"
-        )
-        questions_raw = self._call_llm(gen_prompt)
-        generated_qs = _parse_json_list(questions_raw)
-        if not generated_qs:
-            return 0.0
-
-        original_vec = embedder.embed_query(question)  # type: ignore[union-attr]
-        similarities = []
-        for gq in generated_qs:
-            gq_vec = embedder.embed_query(gq)  # type: ignore[union-attr]
-            sim = _cosine_similarity(original_vec, gq_vec)
-            similarities.append(max(0.0, sim))
-
-        return sum(similarities) / len(similarities) if similarities else 0.0
-
-    def _answer_relevancy_llm(self, question: str, answer: str) -> float:
-        """LLM-based fallback for answer relevancy."""
-        prompt = (
-            "Rate how relevant the following answer is to the question on a scale of 0.0 to 1.0.\n"
-            "Return ONLY a single number between 0.0 and 1.0.\n\n"
-            f"Question: {question}\n"
-            f"Answer: {answer}"
-        )
-        raw = self._call_llm(prompt)
-        return _parse_float(raw)
-
-    # --- Context Precision ---
-
-    def context_precision(
-        self, question: str, contexts: list[str], ground_truth: str
-    ) -> float:
-        """Judge relevance of each context to question+ground_truth.
-
-        Computes average precision (MAP-style) over ranked contexts.
-        """
-        if not contexts:
-            return 0.0
-
-        context_block = "\n\n".join(f"[Context {i+1}]: {c}" for i, c in enumerate(contexts))
-        prompt = (
-            "For each context below, determine if it is relevant to answering the question "
-            "given the ground truth answer.\n"
-            "Return a JSON array of booleans (true if relevant, false if not).\n"
-            "Only return the JSON array.\n\n"
-            f"Question: {question}\n"
-            f"Ground truth answer: {ground_truth}\n\n"
-            f"Contexts:\n{context_block}"
-        )
-        raw = self._call_llm(prompt)
-        relevance = _parse_json_list(raw)
-
-        if not relevance:
-            return 0.0
-
-        if len(relevance) != len(contexts):
-            return 0.0
-
-        # Compute MAP-style average precision
-        relevant_count = 0
-        precision_sum = 0.0
-        for i, is_rel in enumerate(relevance):
-            if is_rel is True:
-                relevant_count += 1
-                precision_sum += relevant_count / (i + 1)
-
-        return precision_sum / relevant_count if relevant_count > 0 else 0.0
-
-    # --- Context Recall ---
-
-    def context_recall(
-        self, question: str, contexts: list[str], ground_truth: str
-    ) -> float:
-        """Break ground truth into claims, check if each is attributable to a context.
-
-        Returns ratio of attributable claims (0.0 - 1.0).
-        """
-        if not ground_truth or not contexts:
-            return 0.0
-
-        context_block = "\n\n".join(f"[Context {i+1}]: {c}" for i, c in enumerate(contexts))
-        prompt = (
-            "Given the ground truth answer and retrieved contexts, determine for each "
-            "claim in the ground truth whether it can be attributed to the contexts.\n\n"
-            "Step 1: Break the ground truth into individual claims.\n"
-            "Step 2: For each claim, check if it is supported by any context.\n\n"
-            "Return a JSON object with two keys:\n"
-            '- "claims": array of claim strings\n'
-            '- "attributable": array of booleans (true if attributable to contexts)\n\n'
-            f"Question: {question}\n"
-            f"Ground truth: {ground_truth}\n\n"
-            f"Contexts:\n{context_block}"
-        )
-        raw = self._call_llm(prompt)
-
-        try:
-            parsed = json.loads(_extract_json(raw))
-            claims = parsed.get("claims", [])
-            attributable = parsed.get("attributable", [])
-        except (json.JSONDecodeError, AttributeError):
-            return 0.0
-
-        if not claims or not attributable:
-            return 0.0
-
-        if len(attributable) != len(claims):
-            return 0.0
-
-        supported = sum(1 for a in attributable if a is True)
-        return supported / len(claims)
-
-    # --- Aggregate ---
-
     def evaluate(
+        self, question: str, answer: str, contexts: list[str], ground_truth: str
+    ) -> MetricScores:
+        """Score one answer. Judge failures are recorded in `errors`, not as 0."""
+        scores = MetricScores()
+        for name, grade in (
+            ("correctness", self._grade_correctness),
+            ("grounding", self._grade_grounding),
+        ):
+            try:
+                grade(scores, question, answer, contexts, ground_truth)
+            except UsageLimitError:
+                raise  # every later call would fail too: stop the run
+            except ClaudeCodeError as exc:
+                logger.warning("Judge failed (%s): %s", name, exc)
+                scores.errors[name] = str(exc)
+        return scores
+
+    def _grade_correctness(
         self,
+        scores: MetricScores,
         question: str,
         answer: str,
         contexts: list[str],
         ground_truth: str,
-        embedder: object | None = None,
-    ) -> MetricScores:
-        """Compute all four metrics and return a MetricScores object."""
-        from rag_engine.eval.models import MetricScores
-
-        return MetricScores(
-            faithfulness=self.faithfulness(question, answer, contexts),
-            answer_relevancy=self.answer_relevancy(question, answer, embedder),
-            context_precision=self.context_precision(question, contexts, ground_truth),
-            context_recall=self.context_recall(question, contexts, ground_truth),
+    ) -> None:
+        reply = self._client.run(
+            CORRECTNESS_PROMPT.format(
+                question=question, expected=ground_truth, answer=answer
+            ),
+            model=self._model,
+            system=CORRECTNESS_SYSTEM,
+            schema=CORRECTNESS_SCHEMA,
+            effort=settings.eval_effort,
         )
+        verdict = reply["verdict"]
+        expected, actual = reply["expected_value"], reply["answer_value"]
+        # The judge reads the numbers; code applies the tolerance, so the rule
+        # is the same for every question.
+        if verdict != "refusal" and expected is not None and actual is not None:
+            verdict = "correct" if numbers_match(expected, actual) else "incorrect"
+        scores.correctness = verdict
+        scores.correctness_reason = reply["reason"]
+        scores.answer_relevancy = max(0.0, min(1.0, reply["relevancy"]))
 
+    def _grade_grounding(
+        self,
+        scores: MetricScores,
+        question: str,
+        answer: str,
+        contexts: list[str],
+        ground_truth: str,
+    ) -> None:
+        if not contexts:
+            # Nothing was retrieved: a real zero for retrieval, not a judge error.
+            scores.context_precision = scores.context_recall = 0.0
+            return
+        reply = self._client.run(
+            GROUNDING_PROMPT.format(
+                question=question,
+                expected=ground_truth,
+                answer=answer,
+                contexts="\n\n".join(
+                    f"[Context {i}]\n{c}" for i, c in enumerate(contexts, 1)
+                ),
+            ),
+            model=self._model,
+            system=GROUNDING_SYSTEM,
+            schema=GROUNDING_SCHEMA,
+            effort=settings.eval_effort,
+        )
+        claims = [c["supported"] for c in reply["answer_claims"]]
+        if claims:
+            scores.faithfulness = sum(claims) / len(claims)
 
-# --- Helpers ---
+        relevance = {c["index"]: c["relevant"] for c in reply["contexts"]}
+        if sorted(relevance) == list(range(1, len(contexts) + 1)):
+            scores.context_precision = average_precision(
+                [relevance[i] for i in sorted(relevance)]
+            )
+        else:
+            scores.errors["context_precision"] = (
+                f"judge graded contexts {sorted(relevance)}, expected 1-{len(contexts)}"
+            )
 
-
-def _extract_json(text: str) -> str:
-    """Extract JSON from text that may contain markdown fences."""
-    # Try to find JSON in code blocks
-    match = re.search(r"```(?:json)?\s*\n?(.*?)```", text, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
-
-
-def _parse_json_list(text: str) -> list:
-    """Parse a JSON array from LLM output."""
-    try:
-        result = json.loads(_extract_json(text))
-        if isinstance(result, list):
-            return result
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return []
-
-
-def _parse_float(text: str) -> float:
-    """Parse a float from LLM output, clamped to [0.0, 1.0]."""
-    try:
-        match = re.search(r"(\d+\.?\d*)", text.strip())
-        if match:
-            return max(0.0, min(1.0, float(match.group(1))))
-    except (ValueError, TypeError):
-        pass
-    return 0.0
-
-
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    """Compute cosine similarity between two vectors."""
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(x * x for x in b) ** 0.5
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
+        facts = [f["found"] for f in reply["expected_facts"]]
+        if facts:
+            scores.context_recall = sum(facts) / len(facts)
+        else:
+            scores.errors["context_recall"] = "judge listed no expected facts"

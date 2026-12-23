@@ -1,4 +1,4 @@
-"""Bulk-ingest FinanceBench PDFs into Qdrant for evaluation."""
+"""Bulk-ingest FinanceBench PDFs for evaluation."""
 
 import argparse
 import asyncio
@@ -7,42 +7,14 @@ import logging
 import time
 from pathlib import Path
 
-from qdrant_client import AsyncQdrantClient, models
-
 from rag_engine.config import settings
 from rag_engine.ingestion.embedder import Embedder
 from rag_engine.ingestion.parser import generate_document_id
 from rag_engine.ingestion.pipeline import ingest_pdf
+from rag_engine.store import create_store
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-async def _get_ingested_doc_ids(
-    client: AsyncQdrantClient, collection_name: str
-) -> set[str]:
-    """Get set of document_ids already in the collection."""
-    try:
-        # Scroll through unique document_ids
-        doc_ids: set[str] = set()
-        offset = None
-        while True:
-            results, offset = await client.scroll(
-                collection_name=collection_name,
-                scroll_filter=None,
-                limit=100,
-                offset=offset,
-                with_payload=["document_id"],
-                with_vectors=False,
-            )
-            for point in results:
-                if point.payload and "document_id" in point.payload:
-                    doc_ids.add(point.payload["document_id"])
-            if offset is None:
-                break
-        return doc_ids
-    except Exception:
-        return set()
 
 
 async def main() -> None:
@@ -68,20 +40,22 @@ async def main() -> None:
 
     logger.info("Found %d unique PDFs to ingest", len(pdfs))
 
-    client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
+    store = create_store()
+    # Share one embedder across all documents to avoid reloading models
+    embedder = Embedder()
 
     if args.clean:
-        try:
-            await client.delete_collection(settings.collection_name)
-            logger.info("Deleted existing collection '%s'", settings.collection_name)
-        except Exception:
-            pass
-        ingested_ids: set[str] = set()
-    else:
-        # Check which docs are already ingested
-        ingested_ids = await _get_ingested_doc_ids(client, settings.collection_name)
-        if ingested_ids:
-            logger.info("Found %d documents already ingested, will skip them", len(ingested_ids))
+        await store.delete_collection(settings.collection_name)
+        logger.info("Deleted collection '%s'", settings.collection_name)
+    await store.ensure_collection(settings.collection_name, embedder.dense_dim)
+
+    ingested_ids = {
+        filing.document_id
+        for company in {company for _, company in pdfs}
+        for filing in await store.list_filings(settings.collection_name, company)
+    }
+    if ingested_ids:
+        logger.info("Found %d documents already ingested, will skip them", len(ingested_ids))
 
     # Filter out already-ingested PDFs
     remaining: list[tuple[str, str]] = []
@@ -91,9 +65,6 @@ async def main() -> None:
             remaining.append((doc_name, company))
 
     logger.info("%d PDFs remaining to ingest (skipping %d already done)", len(remaining), len(pdfs) - len(remaining))
-
-    # Share one embedder across all documents to avoid reloading models
-    embedder = Embedder()
 
     # Create Anthropic client for contextual embeddings (reused across documents)
     anthropic_client = None
@@ -119,7 +90,7 @@ async def main() -> None:
 
         try:
             doc_id, n_chunks = await ingest_pdf(
-                client=client,
+                store=store,
                 file_path=str(pdf_path),
                 company_name=company,
                 embedder=embedder,
@@ -136,7 +107,7 @@ async def main() -> None:
             failed.append(doc_name)
 
     elapsed = time.time() - start_time
-    await client.close()
+    await store.close()
 
     logger.info("=== Bulk Ingestion Complete ===")
     logger.info("  New documents: %d/%d", len(remaining) - len(failed), len(remaining))

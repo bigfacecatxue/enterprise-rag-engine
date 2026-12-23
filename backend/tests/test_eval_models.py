@@ -47,10 +47,11 @@ def test_rag_output():
 
 def test_metric_scores_defaults():
     scores = MetricScores()
-    assert scores.faithfulness == 0.0
-    assert scores.answer_relevancy == 0.0
-    assert scores.context_precision == 0.0
-    assert scores.context_recall == 0.0
+    assert scores.correctness is None
+    assert scores.faithfulness is None
+    assert scores.answer_relevancy is None
+    assert scores.context_precision is None
+    assert scores.context_recall is None
 
 
 def test_metric_scores_values():

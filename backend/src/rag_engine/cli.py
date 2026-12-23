@@ -11,26 +11,24 @@ from pathlib import Path
 from rag_engine.config import settings
 
 
-async def _create_qdrant_client():  # noqa: ANN202
-    """Create an AsyncQdrantClient with a health-check."""
-    from qdrant_client import AsyncQdrantClient
+async def _open_store():  # noqa: ANN202
+    """Open the vector store, or exit if it can't be reached."""
+    from rag_engine.store import create_store
 
-    client = AsyncQdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
     try:
-        await client.get_collections()
-    except Exception:
-        print(
-            f"ERROR: Cannot connect to Qdrant at {settings.qdrant_host}:{settings.qdrant_port}\n"
-            "Make sure Qdrant is running. You can start it with:\n"
-            "  docker run -p 6333:6333 qdrant/qdrant",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    return client
+        store = create_store()
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc}")
+    try:
+        await store.check()
+    except Exception as exc:
+        await store.close()
+        sys.exit(f"ERROR: Cannot reach turbopuffer: {exc}")
+    return store
 
 
 async def cmd_ingest(args: argparse.Namespace) -> None:
-    """Ingest one or more PDF files into Qdrant."""
+    """Ingest one or more PDF files into the vector store."""
     from rag_engine.ingestion.embedder import Embedder
     from rag_engine.ingestion.pipeline import ingest_pdf
 
@@ -50,7 +48,7 @@ async def cmd_ingest(args: argparse.Namespace) -> None:
         print("ERROR: No PDF files to ingest.", file=sys.stderr)
         sys.exit(1)
 
-    client = await _create_qdrant_client()
+    store = await _open_store()
     embedder = Embedder()
 
     # Optional Anthropic client for contextual embeddings
@@ -72,7 +70,7 @@ async def cmd_ingest(args: argparse.Namespace) -> None:
         print(f"[{i + 1}/{len(paths)}] Ingesting {pdf_path.name}...", end=" ", flush=True)
         try:
             doc_id, n_chunks = await ingest_pdf(
-                client=client,
+                store=store,
                 file_path=str(pdf_path),
                 company_name=args.company,
                 collection_name=args.collection,
@@ -86,7 +84,7 @@ async def cmd_ingest(args: argparse.Namespace) -> None:
             print(f"FAILED: {exc}", file=sys.stderr)
             failed.append(pdf_path.name)
 
-    await client.close()
+    await store.close()
     elapsed = time.time() - start
 
     print(f"\nDone in {elapsed:.1f}s — {total_chunks} chunks from {len(paths) - len(failed)} files")
@@ -108,11 +106,11 @@ async def cmd_query(args: argparse.Namespace) -> None:
     from rag_engine.retrieval.expander import QueryExpander
     from rag_engine.retrieval.reranker import Reranker
 
-    client = await _create_qdrant_client()
+    store = await _open_store()
 
     # Pre-load models once
     embedder = Embedder()
-    reranker = Reranker()
+    reranker = Reranker() if settings.rerank_enabled else None
     generator = AnswerGenerator()
     expander = QueryExpander()
 
@@ -135,7 +133,7 @@ async def cmd_query(args: argparse.Namespace) -> None:
 
             if args.no_stream:
                 response = await retrieve(
-                    client=client,
+                    store=store,
                     query=query,
                     collection_name=args.collection,
                     company_name=args.company,
@@ -151,7 +149,7 @@ async def cmd_query(args: argparse.Namespace) -> None:
                 print("\nAnswer: ", end="", flush=True)
                 sources = []
                 async for event in retrieve_stream(
-                    client=client,
+                    store=store,
                     query=query,
                     collection_name=args.collection,
                     company_name=args.company,
@@ -173,7 +171,7 @@ async def cmd_query(args: argparse.Namespace) -> None:
         pass
 
     print("Goodbye!")
-    await client.close()
+    await store.close()
 
 
 def _print_sources(sources: list) -> None:
@@ -186,7 +184,7 @@ def _print_sources(sources: list) -> None:
         label = meta.source_file
         if meta.company_name:
             label += f" ({meta.company_name})"
-        print(f"  [{i}] {label}, p.{meta.page_number}")
+        print(f"  [{i}] {label}, p.{meta.page_label}")
     print()
 
 
@@ -202,14 +200,14 @@ def main() -> None:
     ingest_p = subparsers.add_parser("ingest", help="Ingest PDF files into the vector store")
     ingest_p.add_argument("files", nargs="+", help="PDF file paths to ingest")
     ingest_p.add_argument("--company", default="", help="Company name for metadata filtering")
-    ingest_p.add_argument("--collection", default="", help="Qdrant collection name")
+    ingest_p.add_argument("--collection", default="", help="Collection name")
     ingest_p.add_argument(
         "--force-reparse", action="store_true", help="Ignore parse cache, re-parse PDFs"
     )
 
     # --- query ---
     query_p = subparsers.add_parser("query", help="Interactive Q&A over ingested documents")
-    query_p.add_argument("--collection", default="", help="Qdrant collection name")
+    query_p.add_argument("--collection", default="", help="Collection name")
     query_p.add_argument("--company", default="", help="Filter results by company name")
     query_p.add_argument("--no-sources", action="store_true", help="Hide source citations")
     query_p.add_argument("--no-stream", action="store_true", help="Wait for full answer instead of streaming")

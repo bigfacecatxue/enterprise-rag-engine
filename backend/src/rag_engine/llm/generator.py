@@ -37,7 +37,7 @@ def format_context(sources: list[SearchResult]) -> str:
     blocks: list[str] = []
     for i, src in enumerate(sources, 1):
         meta = src.metadata
-        header = f"[{i}] (Source: {meta.source_file}, Page: {meta.page_number}"
+        header = f"[{i}] (Source: {meta.source_file}, Page: {meta.page_label}"
         if meta.company_name:
             header += f", Company: {meta.company_name}"
         header += ")"
@@ -61,12 +61,15 @@ class AnswerGenerator:
         model: str = "",
         max_tokens: int = 0,
         temperature: float | None = None,
+        raise_on_error: bool = False,
     ) -> None:
         self._client = client
         self._api_key = api_key or settings.anthropic_api_key
         self._model = model or settings.llm_model
         self._max_tokens = max_tokens or settings.llm_max_tokens
         self._temperature = temperature if temperature is not None else settings.llm_temperature
+        # Evals set this: a fallback answer must not be scored as a real one.
+        self._raise_on_error = raise_on_error
 
     @property
     def client(self) -> Anthropic | None:
@@ -109,6 +112,8 @@ class AnswerGenerator:
             )
             return response.content[0].text
         except Exception:
+            if self._raise_on_error:
+                raise
             logger.warning("Claude API call failed; returning placeholder answer", exc_info=True)
             return fallback
 
