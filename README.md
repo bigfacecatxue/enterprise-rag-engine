@@ -156,6 +156,23 @@ All settings can be overridden via environment variables or a `.env` file in `ba
 | `FILING_SELECTION_MODEL` | `claude-haiku-5-5` | Model that picks the filings |
 | `FILING_SELECTION_SHARE` | `0.6` | Share of sources taken from the picked filings |
 
+## Evaluation
+
+Results on [FinanceBench](https://github.com/patronus-ai/financebench) (150 questions about SEC filings, December 2026):
+
+| Measure | Result |
+|---|---|
+| Correct answers (Claude as judge) | 128/150 (85%) |
+| Any evidence page in the top 10 | 143/150 (95%) |
+| Any evidence page in the top 5 (what Claude gets) | 135/150 (90%) |
+| Every evidence page in the top 5 | 128/150 (85%) |
+
+Of the 22 wrong answers, 6 were missing data that retrieval didn't find. Most of the others come from differing ratio definitions, disputed reference answers or scoring. See the [failure analysis](backend/eval/FAILURE_ANALYSIS.md).
+
+**Known limitation:** questions that need two financial statements (for example, cash flow divided by current liabilities) can fail when the search finds only one of them.
+
+**Recommended enhancement:** a query router that detects these questions and searches for each statement separately. It isn't built yet because only 3 failures had this cause, too few to tune or test a router; it needs more multi-table questions first.
+
 ## Running Tests
 
 ```bash
@@ -181,6 +198,7 @@ enterprise-rag-engine/
 │   │   ├── models/             # Pydantic schemas
 │   │   ├── eval/               # Evaluation framework
 │   │   └── utils/              # Table linearization utilities
+│   ├── eval/                   # Evaluation analyses
 │   └── tests/
 └── scripts/                    # Utility scripts
 ```
