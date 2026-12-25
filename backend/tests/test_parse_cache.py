@@ -75,7 +75,6 @@ class TestPipelineCacheIntegration:
         mock_settings.parse_cache_enabled = True
         mock_settings.parse_cache_dir = str(tmp_path)
         mock_settings.collection_name = "documents"
-        mock_settings.parent_chunk_size = 8000
         mock_settings.chunk_size = 2000
         mock_settings.chunk_overlap = 200
         mock_gen_id.return_value = "doc123"
@@ -103,7 +102,6 @@ class TestPipelineCacheIntegration:
         mock_settings.parse_cache_enabled = True
         mock_settings.parse_cache_dir = str(tmp_path)
         mock_settings.collection_name = "documents"
-        mock_settings.parent_chunk_size = 8000
         mock_settings.chunk_size = 2000
         mock_settings.chunk_overlap = 200
         mock_gen_id.return_value = "doc123"
@@ -132,7 +130,6 @@ class TestPipelineCacheIntegration:
 
         mock_settings.parse_cache_enabled = False
         mock_settings.collection_name = "documents"
-        mock_settings.parent_chunk_size = 8000
         mock_settings.chunk_size = 2000
         mock_settings.chunk_overlap = 200
         mock_gen_id.return_value = "doc123"

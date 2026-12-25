@@ -7,7 +7,6 @@ class Settings(BaseSettings):
     # your documents and questions leaves this machine.
     turbopuffer_api_key: str = ""
     turbopuffer_region: str = "aws-ca-central-1"
-    log_level: str = "info"
 
     # Embedding models. Embedder auto-detects backend: the Voyage API for
     # "voyage-*" models (filing text leaves this machine), FastEmbed for models
@@ -29,7 +28,6 @@ class Settings(BaseSettings):
     # Chunking
     chunk_size: int = 2000
     chunk_overlap: int = 200
-    parent_chunk_size: int = 8000
 
     # Ingestion
     ingestion_batch_size: int = Field(32, gt=0)

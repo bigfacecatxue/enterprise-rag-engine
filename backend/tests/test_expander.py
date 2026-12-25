@@ -1,6 +1,6 @@
 """Tests for LLM-based query expansion."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from rag_engine.retrieval.expander import QueryExpander
 
@@ -51,12 +51,6 @@ def test_expand_api_failure_returns_original():
     result = expander.expand("What was revenue?")
 
     assert result == "What was revenue?"
-
-
-@patch("rag_engine.retrieval.engine.expand_to_neighbours")
-@patch("rag_engine.retrieval.engine.hybrid_search")
-async def _run_retrieve(mock_search, mock_expand):
-    """Helper: not a test, used by test below."""
 
 
 def test_expand_prompt_includes_financial_context():

@@ -2357,7 +2357,6 @@ dev = [
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
-    { name = "python-multipart" },
     { name = "ruff" },
 ]
 
@@ -2387,7 +2386,6 @@ dev = [
     { name = "mypy", specifier = ">=1.14" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.25" },
-    { name = "python-multipart", specifier = ">=0.0.18" },
     { name = "ruff", specifier = ">=0.9" },
 ]
 

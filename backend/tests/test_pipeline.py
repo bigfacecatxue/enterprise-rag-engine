@@ -27,7 +27,6 @@ async def test_ingest_pdf_full_pipeline(
     """Full pipeline should parse, chunk, embed, and upsert."""
     mock_settings.parse_cache_enabled = False
     mock_settings.collection_name = "documents"
-    mock_settings.parent_chunk_size = 8000
     mock_settings.chunk_size = 2000
     mock_settings.chunk_overlap = 200
     mock_settings.contextual_embedding_enabled = False
@@ -104,7 +103,6 @@ async def test_ingest_pdf_deletes_stale_points_before_upsert(
 
     mock_settings.parse_cache_enabled = False
     mock_settings.collection_name = "documents"
-    mock_settings.parent_chunk_size = 8000
     mock_settings.chunk_size = 2000
     mock_settings.chunk_overlap = 200
     mock_settings.contextual_embedding_enabled = False

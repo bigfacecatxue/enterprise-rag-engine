@@ -70,11 +70,6 @@ def _merge_pages(pages: list[str]) -> tuple[str, list[int]]:
     return "\n\n".join(parts), page_starts
 
 
-def _merge_cross_page_tables(pages: list[str]) -> str:
-    """Join pages, merging tables that span page boundaries (text only)."""
-    return _merge_pages(pages)[0]
-
-
 def _page_for_offset(page_starts: list[int], offset: int) -> int:
     """Map a character offset in the merged text to a 1-indexed page number."""
     if not page_starts:
@@ -128,7 +123,7 @@ def _flush_block(
         out.append((block_text, block_type, start + lead))
 
 
-def _segment_blocks_with_offsets(text: str) -> list[tuple[str, str, int]]:
+def _segment_blocks(text: str) -> list[tuple[str, str, int]]:
     """Split text into (content, type, start_offset) blocks.
 
     ``type`` is 'text' or 'table'. ``start_offset`` is the absolute offset in
@@ -174,11 +169,6 @@ def _segment_blocks_with_offsets(text: str) -> list[tuple[str, str, int]]:
         else:
             blocks.append((content, "table", start))
     return blocks
-
-
-def _segment_blocks(text: str) -> list[tuple[str, str]]:
-    """Split text into (content, type) blocks where type is 'text' or 'table'."""
-    return [(content, block_type) for content, block_type, _ in _segment_blocks_with_offsets(text)]
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +232,6 @@ def create_chunks(
     document_id: str,
     source_file: str,
     company_name: str = "",
-    parent_chunk_size: int = 2048,  # accepted for compat; pseudo-parents ignore
     child_chunk_size: int = 512,
     child_chunk_overlap: int = 50,
 ) -> list[Chunk]:
@@ -252,8 +241,6 @@ def create_chunks(
     context is recovered at retrieval time by fetching the neighbours of each
     reranked child within the same document (using `sequence_index`).
     """
-    del parent_chunk_size  # pseudo-parents don't need a parent size
-
     if not texts:
         return []
 
@@ -262,7 +249,7 @@ def create_chunks(
     # Merge cross-page tables (keeping page start offsets) and segment into
     # typed blocks that remember where they sit in the merged text.
     full_text, page_starts = _merge_pages(texts)
-    blocks = _segment_blocks_with_offsets(full_text)
+    blocks = _segment_blocks(full_text)
 
     # Split each block into child-sized pieces
     child_splitter = RecursiveCharacterTextSplitter(

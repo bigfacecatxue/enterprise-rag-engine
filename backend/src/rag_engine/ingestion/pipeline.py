@@ -55,7 +55,6 @@ async def ingest_pdf(
         document_id=document_id,
         source_file=file_path,
         company_name=company_name,
-        parent_chunk_size=settings.parent_chunk_size,
         child_chunk_size=settings.chunk_size,
         child_chunk_overlap=settings.chunk_overlap,
     )

@@ -1,6 +1,5 @@
 """Tests for contextual embeddings."""
 
-import json
 from unittest.mock import MagicMock
 
 from rag_engine.ingestion.contextualizer import (

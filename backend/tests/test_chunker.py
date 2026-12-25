@@ -1,7 +1,7 @@
 import uuid
 
 from rag_engine.ingestion.chunker import (
-    _merge_cross_page_tables,
+    _merge_pages,
     _segment_blocks,
     _split_table,
     create_chunks,
@@ -25,7 +25,6 @@ def test_create_chunks_produces_only_children():
         document_id="doc1",
         source_file="test.pdf",
         company_name="TestCorp",
-        parent_chunk_size=2048,
         child_chunk_size=512,
         child_chunk_overlap=50,
     )
@@ -91,7 +90,7 @@ def test_segment_blocks_detects_tables():
     text = "Some prose.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nMore prose."
     blocks = _segment_blocks(text)
 
-    types = [t for _, t in blocks]
+    types = [t for _, t, _ in blocks]
     assert "table" in types
     assert "text" in types
 
@@ -100,7 +99,7 @@ def test_segment_blocks_pure_text():
     """Text without tables should be a single text block."""
     text = "Just some text.\n\nMore text here."
     blocks = _segment_blocks(text)
-    assert all(t == "text" for _, t in blocks)
+    assert all(t == "text" for _, t, _ in blocks)
 
 
 def test_split_table_small_table_intact():
@@ -145,7 +144,7 @@ def test_merge_cross_page_tables():
     """Tables spanning page boundaries should be merged."""
     page1 = "Some text.\n\n| A | B |\n|---|---|\n| 1 | 2 |"
     page2 = "| 3 | 4 |\n| 5 | 6 |\n\nMore text."
-    result = _merge_cross_page_tables([page1, page2])
+    result, _ = _merge_pages([page1, page2])
 
     # The table rows should be contiguous (no double newline between them)
     assert "| 2 |\n| 3 |" in result
@@ -155,7 +154,7 @@ def test_merge_no_cross_page_table():
     """Pages without spanning tables should join with double newline."""
     page1 = "Some text on page 1."
     page2 = "Some text on page 2."
-    result = _merge_cross_page_tables([page1, page2])
+    result, _ = _merge_pages([page1, page2])
     assert "\n\n" in result
 
 
@@ -166,7 +165,6 @@ def test_table_chunk_has_table_content_type():
         texts,
         document_id="doc1",
         source_file="test.pdf",
-        parent_chunk_size=2048,
         child_chunk_size=2048,
     )
     children = [c for c in chunks if c.metadata.chunk_type == "child"]
@@ -204,7 +202,7 @@ def test_table_block_includes_heading_context():
     """Table blocks should include preceding heading for embedding context."""
     text = "## Consolidated Statement of Cash Flows\n\n| Item | Amount |\n|---|---|\n| Capex | 1234 |"
     blocks = _segment_blocks(text)
-    table_blocks = [(c, t) for c, t in blocks if t == "table"]
+    table_blocks = [(c, t) for c, t, _ in blocks if t == "table"]
     assert len(table_blocks) >= 1
     assert "Cash Flow" in table_blocks[0][0]
     assert "| Capex | 1234 |" in table_blocks[0][0]
@@ -219,7 +217,7 @@ def test_table_block_with_multiline_context():
         "| Segment | 2022 | 2021 |\n|---|---|---|\n| North America | 500 | 450 |"
     )
     blocks = _segment_blocks(text)
-    table_blocks = [(c, t) for c, t in blocks if t == "table"]
+    table_blocks = [(c, t) for c, t, _ in blocks if t == "table"]
     assert "Revenue by Segment" in table_blocks[0][0]
     assert "(in millions)" in table_blocks[0][0]
 

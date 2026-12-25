@@ -147,7 +147,6 @@ All settings can be overridden via environment variables or a `.env` file in `ba
 | `LLM_MODEL` | `claude-sonnet-4-6` | Model for answer generation |
 | `COLLECTION_NAME` | `documents` | Default collection |
 | `CHUNK_SIZE` | `2000` | Child chunk size (characters) |
-| `PARENT_CHUNK_SIZE` | `8000` | Parent chunk size (characters) |
 | `RETRIEVAL_TOP_K` | `50` | Candidates from hybrid search |
 | `RERANK_ENABLED` | `true` | Rerank candidates with `RERANK_MODEL` |
 | `RERANK_MODEL` | `rerank-3` | Voyage reranker, or a local cross-encoder |
@@ -184,21 +183,21 @@ cd backend
 
 ```
 enterprise-rag-engine/
-├── backend/
-│   ├── pyproject.toml
-│   ├── src/rag_engine/
-│   │   ├── cli.py              # CLI (ingest + query commands)
-│   │   ├── config.py           # Settings (pydantic-settings)
-│   │   ├── main.py             # FastAPI app
-│   │   ├── store.py            # Vector store (turbopuffer)
-│   │   ├── api/routes/         # HTTP endpoints
-│   │   ├── ingestion/          # PDF parsing, chunking, embedding
-│   │   ├── retrieval/          # Search, reranking, query expansion
-│   │   ├── llm/                # Claude answer generation
-│   │   ├── models/             # Pydantic schemas
-│   │   ├── eval/               # Evaluation framework
-│   │   └── utils/              # Table linearization utilities
-│   ├── eval/                   # Evaluation analyses
-│   └── tests/
-└── scripts/                    # Utility scripts
+└── backend/
+    ├── pyproject.toml
+    ├── src/rag_engine/
+    │   ├── cli.py              # CLI (ingest + query commands)
+    │   ├── config.py           # Settings (pydantic-settings)
+    │   ├── main.py             # FastAPI app
+    │   ├── store.py            # Vector store (turbopuffer)
+    │   ├── api/routes/         # HTTP endpoints
+    │   ├── ingestion/          # PDF parsing, chunking, embedding
+    │   ├── retrieval/          # Search, reranking, query expansion
+    │   ├── llm/                # Claude answer generation
+    │   ├── models/             # Pydantic schemas
+    │   ├── eval/               # Evaluation framework
+    │   └── utils/              # Table linearization utilities
+    ├── eval/                   # Evaluation analyses
+    ├── scripts/                # Eval ingestion and comparison scripts
+    └── tests/
 ```
